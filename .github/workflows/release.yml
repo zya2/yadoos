@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Deliverable filenames come from build.py VERSION /
+      # Cargo.toml, not from the tag. Refuse to publish a
+      # release whose tag disagrees with the built version.
+      - name: Check tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          tag="${GITHUB_REF_NAME#v}"
+          echo "Cargo.toml version=$version tag=$tag"
+          test "$version" = "$tag"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 clang dosfstools mtools e2fsprogs zstd ovmf
+
+      - name: Install Rust (stable + musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      # Full build: Alpine packages are downloaded from
+      # dl-cdn.alpinelinux.org; no root/mount/loop needed.
+      # The ovmf package lets build.py bundle OVMF firmware
+      # into the Windows starter zip.
+      - name: Build ISO + image + update package + Windows starter
+        run: python3 build.py --zip
+
+      # build.py --zip writes deliverables one level above the
+      # workspace; stage them inside. The raw .img (5.1 GiB
+      # sparse) stays out; the .img.gz carries the same content.
+      - name: Stage release assets + checksums
+        run: |
+          mkdir -p dist
+          cp ../yadoos-*.iso ../yadoos-*.img.gz \
+             ../yadoos-*-update.zip ../yadoos-*-qemu-windows.zip dist/
+          cd dist
+          for f in yadoos-*; do sha256sum "$f" > "$f.sha256"; done
+          ls -lh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yadoos-release
+          path: dist/
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/yadoos-*.iso
+            dist/yadoos-*.img.gz
+            dist/yadoos-*-update.zip
+            dist/yadoos-*-qemu-windows.zip
+            dist/*.sha256
+          generate_release_notes: true
