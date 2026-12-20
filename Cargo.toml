@@ -1,0 +1,33 @@
+[package]
+name = "yadoos"
+version = "0.10.0"
+edition = "2021"
+description = "Virtualization-specialized custom OS userland: PID 1 init + QEMU/KVM supervision via QMP + DCUI-style console GUI + web GUI"
+license = "MIT"
+
+# Everything except TLS is std-only + direct libc FFI (src/sys.rs).
+# TLS uses rustls with the ring provider (same as TokiOS): production
+# TLS correctness is not something to hand-roll. rcgen generates the
+# self-signed certificate, sha2 computes its fingerprint and update
+# package hashes. ring needs a C compiler for the musl target;
+# build.py arranges clang + musl headers. The borrowed parts are the
+# Linux kernel and QEMU (KVM/TCG + device emulation); VM management,
+# QMP control, GUI and web GUI are ours. No systemd, no libvirt.
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+rcgen = "0.14"
+sha2 = "0.10"
+time = "0.3"
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = 2
+strip = true
+lto = true
+codegen-units = 1
+# unwind (not abort): YadoOS is PID 1, so a panic in a web/GUI
+# worker thread must not kill the whole host. catch_unwind
+# boundaries in web::handle_conn and the GUI loop contain
+# thread panics; a panic in init itself still exits PID 1.
+panic = "unwind"

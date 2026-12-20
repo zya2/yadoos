@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""A/B update proof: boot v0.3.5 image, apply v0.4.0 update.zip,
+reboot into slot B and verify version 0.4.0 + bridge API fields."""
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location(
+    "test_yadoos", Path(__file__).resolve().parent / "test-yadoos.py"
+)
+T = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(T)
+Client, check, csrf_of, find_qemu, flash_of, wait_for = (
+    T.Client, T.check, T.csrf_of, T.find_qemu, T.flash_of, T.wait_for,
+)
+ROOT = Path(__file__).resolve().parent.parent
+HTTPS_PORT, WEB_PORT = T.HTTPS_PORT, T.WEB_PORT
+
+
+def main():
+    image = ROOT / "build/yadoos-v0.3.5.img"
+    update = ROOT.parent / "yadoos-v0.4.0-update.zip"
+    assert image.exists() and update.exists(), (image, update)
+    ovmf_dirs = [Path("/usr/share/OVMF"), Path.home() / "workspace/.tools-root/usr/share/OVMF"]
+    ovmf_code = next(d / "OVMF_CODE_4M.fd" for d in ovmf_dirs if (d / "OVMF_CODE_4M.fd").exists())
+    work = Path(tempfile.mkdtemp(prefix="yado-ab-", dir=ROOT / "build"))
+    disk = work / "disk.img"
+    subprocess.run(["cp", "--sparse=always", str(image), str(disk)], check=True)
+    vars_file = work / "OVMF_VARS.fd"
+    shutil.copy2(ovmf_code.parent / "OVMF_VARS_4M.fd", vars_file)
+    serial_log = work / "serial.log"
+    qemu = subprocess.Popen(
+        [
+            find_qemu(), "-machine", "pc", "-m", "2048", "-smp", "2",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+            "-drive", f"if=pflash,format=raw,file={vars_file}",
+            "-drive", f"file={disk},format=raw,if=virtio",
+            "-netdev",
+            f"user,id=net0,hostfwd=tcp::{HTTPS_PORT}-:8443,hostfwd=tcp::{WEB_PORT}-:8080",
+            "-device", "virtio-net-pci,netdev=net0",
+            "-device", "virtio-rng-pci", "-vga", "std",
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-tablet,bus=xhci.0", "-device", "usb-kbd,bus=xhci.0",
+            "-serial", f"file:{serial_log}", "-display", "none",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=open(work / "qemu-stderr.log", "wb"),
+        env={**os.environ, "QEMU_MODULE_DIR": str(Path.home() / "workspace/.tools-root/usr/lib/x86_64-linux-gnu/qemu")},
+    )
+    client = Client()
+
+    def serial_text():
+        return serial_log.read_text(errors="replace") if serial_log.exists() else ""
+
+    def boot_count():
+        return serial_text().count("ready: web GUI")
+
+    def login():
+        pins = re.findall(r"\[web\] PIN: (\d{6})", serial_text())
+        if not pins:
+            return False
+        status, _h, _b = client.post_form("/login", {"pin": pins[-1]})
+        return status == 303 and bool(client.cookie)
+
+    def api():
+        status, _h, data = client.request("GET", "/api/status")
+        return json.loads(data.decode()) if status == 200 else None
+
+    def wait_boot(prev):
+        return bool(wait_for(lambda: boot_count() > prev, 300, "boot")) and bool(
+            wait_for(login, 60, "login")
+        )
+
+    try:
+        check("v0.3.5 boots", wait_boot(0))
+        st = api()
+        check("starting version 0.3.5 slot a",
+              bool(st) and st["version"] == "0.3.5" and st["slot"] == "a",
+              json.dumps(st)[:160] if st else "no api")
+        csrf = csrf_of(client.get("/host")[2])
+        status, headers, _ = client.post_multipart(
+            "/update/upload", {"csrf": csrf}, update.name, update.read_bytes()
+        )
+        ok, msg = flash_of(headers)
+        check("v0.4.0 update applied to inactive slot", ok, msg)
+        prev = boot_count()
+        csrf = csrf_of(client.get("/host")[2])
+        client.post_form("/host/power", {"csrf": csrf, "action": "reboot", "confirm": "POWER"})
+        check("reboot into slot B", wait_boot(prev))
+        st = api()
+        check("slot B is v0.4.0 with bridge/virt API",
+              bool(st) and st["version"] == "0.4.0" and st["slot"] == "b"
+              and "bridges" in st and "virt" in st and "pci_devices" in st,
+              json.dumps(st)[:200] if st else "no api")
+        csrf = csrf_of(client.get("/host")[2])
+        client.post_form("/host/power", {"csrf": csrf, "action": "shutdown", "confirm": "POWER"})
+        try:
+            rc = qemu.wait(timeout=120)
+            check("shutdown", True, f"rc={rc}")
+        except subprocess.TimeoutExpired:
+            check("shutdown", False, "timeout")
+    finally:
+        if qemu.poll() is None:
+            qemu.kill()
+            qemu.wait()
+    print(f"\n{T.checks - len(T.failures)}/{T.checks} checks passed")
+    if T.failures:
+        print("FAILURES:", ", ".join(T.failures))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
