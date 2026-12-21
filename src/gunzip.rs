@@ -166,6 +166,11 @@ fn inflate_block(
     }
 }
 
+/// Raw DEFLATE stream (zip method 8), capped like gzip.
+pub fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
+    inflate(data)
+}
+
 fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut bits = Bits::new(data);
     let mut out: Vec<u8> = Vec::new();

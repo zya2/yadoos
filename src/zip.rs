@@ -93,7 +93,7 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<Entry>, String> {
                 "{name} は圧縮されています。更新パッケージは build.py が作る無圧縮zipを使ってください"
             ));
         }
-        if size > 256 * 1024 * 1024 {
+        if size > 512 * 1024 * 1024 {
             return Err(format!("{name} が大きすぎます"));
         }
         // Duplicate names make "which entry wins" ambiguous:
@@ -102,8 +102,8 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<Entry>, String> {
             return Err(format!("zip内に重複エントリがあります: {name}"));
         }
         total_size += size as u64;
-        if total_size > 512 * 1024 * 1024 {
-            return Err("zipの合計サイズが大きすぎます（512MiB上限）".into());
+        if total_size > 768 * 1024 * 1024 {
+            return Err("zipの合計サイズが大きすぎます（768MiB上限）".into());
         }
         // Local header: data follows name + extra.
         if bytes.get(local_off..local_off + 4) != Some(b"PK\x03\x04") {

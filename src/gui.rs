@@ -1618,6 +1618,7 @@ enum FieldId {
     WatchdogHealth,
     WatchdogHealthPort,
     Wol,
+    TownsRom,
     Kernel,
     Initrd,
     KernelAppend,
@@ -1668,8 +1669,8 @@ struct TextEdit {
     field: FieldId,
 }
 
-const GUEST_OS: [&str; 8] = [
-    "other", "linux", "windows", "freebsd", "sabaos", "tokios", "rust-os", "dos",
+const GUEST_OS: [&str; 9] = [
+    "other", "linux", "windows", "freebsd", "sabaos", "tokios", "rust-os", "dos", "fmtowns",
 ];
 const CPU_MODELS: [&str; 11] = [
     "auto",
@@ -1692,7 +1693,8 @@ const SOUND_MODELS: [&str; 4] = ["none", "hda", "ac97", "sb16"];
 const USB_MODELS: [&str; 4] = ["none", "uhci", "ehci", "xhci"];
 const RTC_BASES: [&str; 2] = ["utc", "localtime"];
 const FIRMWARES: [&str; 2] = ["bios", "uefi"];
-const BOOT_ORDERS: [&str; 9] = [
+const BOOT_ORDERS: [&str; 10] = [
+    "cdrom,floppy,disk",
     "disk,cdrom,network",
     "cdrom,disk,network",
     "floppy,disk,cdrom",
@@ -1746,6 +1748,7 @@ fn guest_os_label(v: &str) -> String {
         "tokios" => "TokiOS".into(),
         "rust-os" => "rust-os".into(),
         "dos" => "DOS（レガシー）".into(),
+        "fmtowns" => "FM TOWNS".into(),
         other => other.to_string(),
     }
 }
@@ -1808,7 +1811,17 @@ fn build_rows(def: &crate::vm::VmDef, is_new: bool) -> Vec<Row> {
         FieldId::Arch,
         "アーキテクチャ".into(),
         format!("{}{}", crate::vm::arch_label(&def.arch),
-            if matches!(def.arch.as_str(), "x86_64" | "i386") { "" } else { "（TCG・実機の1/5〜1/20速度）" }),
+            match def.arch.as_str() { "x86_64" | "i386" => "", "fmtowns" => "（MAME）", _ => "（TCG・実機の1/5〜1/20速度）" }),
+        RowKind::Cycle
+    );
+    fld!(
+        FieldId::TownsRom,
+        "FM TOWNS ROM".into(),
+        if def.towns_rom.is_empty() {
+            "（未設定）Web GUI「イメージ」へROM zipをアップロード".into()
+        } else {
+            def.towns_rom.clone()
+        },
         RowKind::Cycle
     );
     if is_new {
@@ -1847,10 +1860,10 @@ fn build_rows(def: &crate::vm::VmDef, is_new: bool) -> Vec<Row> {
     fld!(
         FieldId::Machine,
         "マシンタイプ".into(),
-        if def.machine == "q35" {
-            "q35（GPUパススルー向け）".into()
-        } else {
-            "pc (i440FX)".into()
+        match def.machine.as_str() {
+            "q35" => "q35（GPUパススルー向け）".into(),
+            "fmtowns" => "fmtowns（FM TOWNS / MAME）".into(),
+            _ => "pc (i440FX)".into(),
         },
         RowKind::Cycle
     );
@@ -2480,8 +2493,8 @@ const WIZARD_STEPS: [&str; 7] = [
     "ネット",
     "確認",
 ];
-const WIZARD_PRESETS: [&str; 8] = [
-    "tokios", "sabaos", "linux", "windows", "freebsd", "legacy", "dos", "other",
+const WIZARD_PRESETS: [&str; 9] = [
+    "tokios", "sabaos", "linux", "windows", "freebsd", "legacy", "dos", "fmtowns", "other",
 ];
 const WIZARD_MEDIA_KINDS: [&str; 4] = ["none", "iso", "img", "template"];
 
@@ -2494,6 +2507,7 @@ fn wizard_preset_label(v: &str) -> String {
         "freebsd" => "FreeBSD（UEFI/2GiB/virtio）".into(),
         "legacy" => "レガシーBIOS（BIOS/IDE/rtl8139）".into(),
         "dos" => "DOS（BIOS/64MiB/IDE/NE2000 ISA/SB16）".into(),
+        "fmtowns" => "FM TOWNS（MAME/4MiB/CD+FD+SCSI HDD/ROM持ち込み）".into(),
         "other" => "その他（UEFI/2GiB/virtio）".into(),
         other => other.to_string(),
     }
@@ -2545,7 +2559,7 @@ fn build_wizard_rows(ui: &Ui, def: &crate::vm::VmDef, step: usize) -> Vec<Row> {
                 FieldId::Arch,
                 "アーキテクチャ".into(),
                 format!("{}{}", crate::vm::arch_label(&def.arch),
-                    if matches!(def.arch.as_str(), "x86_64" | "i386") { "" } else { "（TCG・実機の1/5〜1/20速度）" }),
+                    match def.arch.as_str() { "x86_64" | "i386" => "", "fmtowns" => "（MAME）", _ => "（TCG・実機の1/5〜1/20速度）" }),
                 RowKind::Cycle
             );
             fld!(
@@ -2554,6 +2568,18 @@ fn build_wizard_rows(ui: &Ui, def: &crate::vm::VmDef, step: usize) -> Vec<Row> {
                 wizard_preset_label(&ui.edit_preset),
                 RowKind::Cycle
             );
+            if def.arch == "fmtowns" || ui.edit_preset == "fmtowns" {
+                fld!(
+                    FieldId::TownsRom,
+                    "FM TOWNS ROM".into(),
+                    if def.towns_rom.is_empty() {
+                        "（未設定）Web GUI「イメージ」へROM zipをアップロード".into()
+                    } else {
+                        def.towns_rom.clone()
+                    },
+                    RowKind::Cycle
+                );
+            }
             fld!(
                 FieldId::Firmware,
                 "ファームウェア".into(),
@@ -2923,7 +2949,11 @@ fn apply_wizard_media(ui: &mut Ui) {
                 d0.copy_source = false;
                 d0.readonly = false;
             }
-            def.boot_order = "cdrom,disk,network".into();
+            def.boot_order = if ui.edit_preset == "fmtowns" {
+                "cdrom,floppy,disk".into()
+            } else {
+                "cdrom,disk,network".into()
+            };
         }
         "img" => {
             def.cdroms.clear();
@@ -2939,7 +2969,7 @@ fn apply_wizard_media(ui: &mut Ui) {
                     }
                 }
             }
-            if !matches!(ui.edit_preset.as_str(), "legacy" | "dos") {
+            if !matches!(ui.edit_preset.as_str(), "legacy" | "dos" | "fmtowns") {
                 def.firmware = "uefi".into();
             }
             def.boot_order = "disk,cdrom,network".into();
@@ -2956,7 +2986,7 @@ fn apply_wizard_media(ui: &mut Ui) {
                     d0.size_gib = d0.size_gib.max((*gib).max(1));
                 }
             }
-            if !matches!(ui.edit_preset.as_str(), "legacy" | "dos") {
+            if !matches!(ui.edit_preset.as_str(), "legacy" | "dos" | "fmtowns") {
                 def.firmware = "uefi".into();
             }
             def.boot_order = "disk,cdrom,network".into();
@@ -3071,6 +3101,7 @@ struct Ui {
     edit_disk_images: Vec<String>,
     edit_kernel_images: Vec<String>,
     edit_floppies: Vec<String>,
+    edit_roms: Vec<String>,
     // Creation wizard (new VMs only; None = full detailed editor).
     edit_step: Option<usize>,
     edit_last_step: usize,
@@ -3160,6 +3191,7 @@ impl Ui {
             edit_disk_images: Vec::new(),
             edit_kernel_images: Vec::new(),
             edit_floppies: Vec::new(),
+            edit_roms: Vec::new(),
             edit_step: None,
             edit_last_step: 0,
             edit_preset: "linux".into(),
@@ -3377,6 +3409,11 @@ fn open_editor(ui: &mut Ui, snap: &Snap, is_new: bool) {
         .collect();
     ui.edit_floppies = crate::vm::list_floppy()
         .into_iter()
+        .map(|m| m.name)
+        .collect();
+    ui.edit_roms = crate::vm::list_media_all()
+        .into_iter()
+        .filter(|m| m.kind == "rom")
         .map(|m| m.name)
         .collect();
     // Creation starts in the step wizard; editing uses the full editor.
@@ -3827,6 +3864,7 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
     let disk_images = ui.edit_disk_images.clone();
     let kernel_images = ui.edit_kernel_images.clone();
     let floppies = ui.edit_floppies.clone();
+    let roms = ui.edit_roms.clone();
     let mut error = String::new();
     {
         let Some(def) = &mut ui.edit_def else { return };
@@ -3847,7 +3885,23 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
                     // Handled below, outside the def borrow.
                 }
             }
-            FieldId::GuestOs => def.guest_os = cycle(&GUEST_OS, &def.guest_os, dir),
+            FieldId::GuestOs => {
+                def.guest_os = cycle(&GUEST_OS, &def.guest_os, dir);
+                if def.guest_os == "fmtowns" && def.arch != "fmtowns" {
+                    let _ = crate::vm::apply_arch_preset(def, "fmtowns");
+                }
+            }
+            FieldId::TownsRom => {
+                let mut options: Vec<String> = vec![String::new()];
+                for name in &roms {
+                    if !options.contains(name) { options.push(name.clone()); }
+                }
+                if !def.towns_rom.is_empty() && !options.contains(&def.towns_rom) {
+                    options.push(def.towns_rom.clone());
+                }
+                let refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
+                def.towns_rom = cycle(&refs, &def.towns_rom.clone(), dir);
+            }
             FieldId::Arch => {
                 let ids: Vec<&str> = crate::vm::ARCHES.iter().map(|a| a.id).collect();
                 let next = cycle(&ids, &def.arch, dir);
@@ -3857,15 +3911,18 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
             FieldId::Cores => def.cores = step(def.cores, dir, 1, 1, 64),
             FieldId::Threads => def.threads = step(def.threads, dir, 1, 1, 8),
             FieldId::CpuModel => def.cpu_model = cycle(&CPU_MODELS, &def.cpu_model, dir),
-            FieldId::Machine => def.machine = cycle(&["pc", "q35"], &def.machine, dir),
+            FieldId::Machine => def.machine = cycle(&["pc", "q35", "fmtowns"], &def.machine, dir),
             FieldId::NestedVirt => def.nested_virt = !def.nested_virt,
             FieldId::HvEnlighten => {
                 def.hv_enlighten = cycle(&["auto", "on", "off"], &def.hv_enlighten, dir)
             }
             FieldId::Ram => {
-                // Fine 16MiB steps in the DOS range, 256MiB above.
-                let amount = if def.ram_mib < 128 { 16 } else { 256 };
-                def.ram_mib = step(def.ram_mib, dir, amount, 16, 262144)
+                if def.arch == "fmtowns" {
+                    def.ram_mib = step(def.ram_mib, dir, 1, 1, 6)
+                } else {
+                    let amount = if def.ram_mib < 128 { 16 } else { 256 };
+                    def.ram_mib = step(def.ram_mib, dir, amount, 16, 262144)
+                }
             }
             FieldId::Balloon => def.balloon = !def.balloon,
             FieldId::DiskSize(i) => {
@@ -10188,6 +10245,7 @@ mod tests {
                 "VM名",
                 "ゲストOS",
                 "アーキテクチャ",
+                "FM TOWNS ROM",
                 "CPUソケット",
                 "コア/ソケット",
                 "スレッド/コア",

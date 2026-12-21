@@ -579,7 +579,7 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
         for (i, disk) in def.disks.iter().enumerate() {
             let arcname = format!("disk{i}.qcow2");
             let dest = staging.join(&arcname);
-            if running && !disk.readonly {
+            if running && !disk.readonly && !vm::is_fmtowns(&def.arch) {
                 live_backup_disk(id, i, &dest)?;
             } else {
                 let src = vm::disk_file_path(&data_dir, &def, i);
@@ -609,6 +609,13 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
         }
         let nvram = vm::vm_dir(&data_dir, id).join("nvram.fd");
         let has_nvram = nvram.exists();
+        // FM TOWNS ROM zip is the user's own copyrighted file;
+        // include it so a restore is bootable, and treat the
+        // archive as containing copyrighted material.
+        let rom_src = if vm::is_fmtowns(&def.arch) && !def.towns_rom.is_empty() {
+            vm::media_path(&data_dir, &def.towns_rom)
+        } else { None };
+        let has_rom = rom_src.is_some();
         // vm.conf fragment from the SAME def snapshot the disks
         // were captured from (not a re-read that could differ).
         let mut fragment_cfg = vm::config_snapshot();
@@ -633,6 +640,7 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
         manifest.push_str(&format!("source={source}\n"));
         manifest.push_str(&format!("disks={}\n", def.disks.len()));
         manifest.push_str(&format!("nvram={}\n", if has_nvram { 1 } else { 0 }));
+        manifest.push_str(&format!("towns_rom={}\n", if has_rom { 1 } else { 0 }));
         let mut file_lines = String::new();
         for (arcname, path, role) in &staged {
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -643,6 +651,11 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
             let size = std::fs::metadata(&nvram).map(|m| m.len()).unwrap_or(0);
             let sha = ops::sha256_file(&nvram)?;
             file_lines.push_str(&format!("file=nvram.fd|{size}|{sha}|nvram\n"));
+        }
+        if let Some(rom) = &rom_src {
+            let size = std::fs::metadata(rom).map(|m| m.len()).unwrap_or(0);
+            let sha = ops::sha256_file(rom)?;
+            file_lines.push_str(&format!("file=towns-rom.zip|{size}|{sha}|rom\n"));
         }
         let vm_conf_sha = ops::sha256_hex(vm_conf.as_bytes());
         file_lines.push_str(&format!(
@@ -679,6 +692,9 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
             }
             if has_nvram {
                 tar_write_file(&mut w, "nvram.fd", &nvram)?;
+            }
+            if let Some(rom) = &rom_src {
+                tar_write_file(&mut w, "towns-rom.zip", rom)?;
             }
             w.write_all(&[0u8; 1024])
                 .map_err(|e| format!("アーカイブ書き込み失敗: {e}"))?;
@@ -863,6 +879,7 @@ fn verify_and_stage(name: &str) -> Result<VerifiedArchive, String> {
                 || entry.name == "vm.conf"
                 || entry.name == "yadoos.conf"
                 || entry.name == "nvram.fd"
+                || entry.name == "towns-rom.zip"
                 || (entry.name.starts_with("disk") && entry.name.ends_with(".qcow2"));
             if !known || entry.name.contains('/') {
                 return Err(format!("アーカイブ内の不明なエントリ: {}", entry.name));
@@ -1132,7 +1149,15 @@ fn restore_verified(
         for i in 0..def.disks.len() {
             let staged = verified.staging.join(format!("disk{i}.qcow2"));
             let tmp = dir.join(format!(".restore-disk{i}.tmp"));
-            std::fs::copy(&staged, &tmp).map_err(|e| format!("ディスク配置失敗: {e}"))?;
+            if vm::is_fmtowns(&def.arch) {
+                vm::qemu_img(&[
+                    "convert".into(), "-O".into(), "raw".into(),
+                    staged.to_string_lossy().into_owned(),
+                    tmp.to_string_lossy().into_owned(),
+                ]).map_err(|e| format!("ディスク変換失敗: {e}"))?;
+            } else {
+                std::fs::copy(&staged, &tmp).map_err(|e| format!("ディスク配置失敗: {e}"))?;
+            }
             if let Ok(f) = std::fs::File::open(&tmp) {
                 let _ = f.sync_all();
             }
@@ -1172,7 +1197,7 @@ fn restore_verified(
     };
     let mut swap_result: Result<(), String> = Ok(());
     for i in 0..def.disks.len() {
-        let dest = vm::disk_path_for(&data_dir, target, i);
+        let dest = vm::disk_path_for_arch(&data_dir, target, i, &def.arch);
         let tmp = dir.join(format!(".restore-disk{i}.tmp"));
         if let Err(e) = swap(&dest, &tmp, &format!("disk{i}"), &mut swapped) {
             swap_result = Err(e);
@@ -1183,7 +1208,11 @@ fn restore_verified(
         // Stale own disks beyond the restored count: move aside,
         // delete only after config save succeeds.
         for i in def.disks.len()..8 {
-            let dest = vm::disk_path_for(&data_dir, target, i);
+          for dest in [
+            vm::disk_path_for_arch(&data_dir, target, i, &def.arch),
+            vm::disk_path_for_arch(&data_dir, target, i, "x86_64"),
+            vm::disk_path_for_arch(&data_dir, target, i, "fmtowns"),
+          ] {
             if dest.exists() {
                 let old = dir.join(format!(".restore-old-disk{i}"));
                 let _ = std::fs::remove_file(&old);
@@ -1191,6 +1220,7 @@ fn restore_verified(
                     swapped.push((dest, Some(old)));
                 }
             }
+          }
         }
         if staged_nvram {
             let dest = dir.join("nvram.fd");
@@ -1234,6 +1264,16 @@ fn restore_verified(
         return Err(format!(
             "復元に失敗したため元のVMをそのまま残しました: {e}"
         ));
+    }
+    // FM TOWNS ROM zip back into the media library.
+    let rom_staged = verified.staging.join("towns-rom.zip");
+    if rom_staged.exists() && !def.towns_rom.is_empty() {
+        let roms_dir = data_dir.join("roms");
+        let _ = std::fs::create_dir_all(&roms_dir);
+        let dest = roms_dir.join(&def.towns_rom);
+        if !dest.exists() {
+            let _ = std::fs::copy(&rom_staged, &dest);
+        }
     }
     // Success: old disks can go now.
     for (_, old) in &swapped {

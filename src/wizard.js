@@ -34,6 +34,7 @@
     freebsd: { guest: 'freebsd', firmware: 'uefi', cores: 2, ram: 2048, bus: 'virtio', nic: 'virtio',  video: 'std',    rtc: 'utc',       usb: 'ehci', sound: 'none', balloon: true },
     legacy:  { guest: 'other',   firmware: 'bios', cores: 1, ram: 512,  bus: 'ide',    nic: 'rtl8139', video: 'cirrus', rtc: 'localtime', usb: 'uhci', sound: 'ac97', balloon: false },
     dos:     { guest: 'dos',     firmware: 'bios', cores: 1, ram: 64,   bus: 'ide',    nic: 'ne2k_isa', video: 'cirrus', rtc: 'localtime', usb: 'none', sound: 'sb16', balloon: false, cpu: 'pentium2', hpet: false },
+    fmtowns: { guest: 'fmtowns', firmware: 'bios', cores: 1, ram: 4,    bus: 'scsi',   nic: 'none',    video: 'std',    rtc: 'localtime', usb: 'none', sound: 'sb16', balloon: false, arch: 'fmtowns' },
     other:   { guest: 'other',   firmware: 'uefi', cores: 2, ram: 2048, bus: 'virtio', nic: 'virtio',  video: 'std',    rtc: 'utc',       usb: 'xhci', sound: 'none', balloon: true }
   };
 
@@ -55,11 +56,13 @@
     dSet('rtc_base', p.rtc);
     dSet('usb', p.usb);
     dSet('sound', p.sound);
+    if (p.arch) { setVal('w-arch', p.arch); dSet('arch', p.arch); }
     sync();
   }
 
   function inferPreset(name) {
     var n = (name || '').toLowerCase();
+    if (n.indexOf('fmtowns') >= 0 || n.indexOf('towns') >= 0) return 'fmtowns';
     if (n.indexOf('freedos') >= 0 || n.indexOf('msdos') >= 0 || n.indexOf('dos') >= 0) return 'dos';
     if (n.indexOf('tokios') >= 0) return 'tokios';
     if (n.indexOf('sabaos') >= 0) return 'sabaos';
@@ -100,7 +103,7 @@
       dSet('boot_order', 'disk,cdrom,network');
       form.action = slug && slug.value ? '/vm/clone' : '/vm/create';
     } else {
-      dSet('boot_order', 'disk,cdrom,network');
+      dSet('boot_order', dVal('arch') === 'fmtowns' ? 'cdrom,floppy,disk' : 'disk,cdrom,network');
       if (slug) slug.value = '';
       form.action = '/vm/create';
     }

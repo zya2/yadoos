@@ -288,11 +288,11 @@ def inject_test_pin(disk, entry_name="yadoos-a.conf"):
 
 
 def main():
-    image = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/yadoos-v0.10.0.img"
+    image = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/yadoos-v0.11.0.img"
     update_zip = (
         Path(sys.argv[2])
         if len(sys.argv) > 2
-        else ROOT.parent / "yadoos-v0.10.0-update.zip"
+        else ROOT.parent / "yadoos-v0.11.0-update.zip"
     )
     if not image.exists():
         raise SystemExit(f"image not found: {image}")
@@ -322,7 +322,7 @@ def main():
             # actually run under it. Real hardware KVM is real;
             # nested integration tests exercise the TCG path.
             "-cpu", "qemu64,-svm",
-            "-m", "2048",
+            "-m", "4096",
             "-smp", "2",
             "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
             "-drive", f"if=pflash,format=raw,file={vars_file}",
@@ -466,7 +466,7 @@ def main():
         check("PIN login works", login())
         st = api()
         check("api status: version/slot/accel",
-              bool(st) and st["version"] == "0.10.0" and st["slot"] == "a" and st["accel"] in ("tcg", "kvm"),
+              bool(st) and st["version"] == "0.11.0" and st["slot"] == "a" and st["accel"] in ("tcg", "kvm"),
               json.dumps(st)[:200] if st else "no api")
         status, _h, html = client.get("/")
         check("dashboard shows VM list", status == 200 and "仮想マシン" in html)
@@ -1935,7 +1935,7 @@ def main():
                     check("console settings GUI screenshot", False, str(e))
             if not opened:
                 continue
-            for _ in range(10):
+            for _ in range(11):
                 sendkey_change("down")
             sendkey_change("right")
             sendkey_change("f9")

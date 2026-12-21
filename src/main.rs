@@ -35,6 +35,7 @@ mod settings;
 mod state;
 mod sys;
 mod tls;
+mod towns;
 mod update;
 mod vm;
 mod vncproxy;

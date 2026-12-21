@@ -23,8 +23,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::json::{self, Json};
@@ -184,6 +184,7 @@ pub const ARCHES: &[ArchInfo] = &[
     ArchInfo { id:"avr", label:"AVR（Arduino Mega 2560）", machine:"mega2560", cpu:"", firmware_label:"カーネル直接起動等", ram_mib:16, vcpu:1, max_ram_mib:16, max_vcpu:1, disk_bus:"none", nic_model:"none", video:"none", firmware:"bios", usb:"none", pci:false, note:"TCG、カーネル直接起動が必要（カーネル欄のスケッチELFをフラッシュへ-biosとして載せる）。ディスク/NIC/画面なし、シリアル（USART）最大4ch。RAM指定は実機固定容量のため上限16MiB" },
     ArchInfo { id:"hexagon", label:"Qualcomm Hexagon（virt）", machine:"virt", cpu:"", firmware_label:"カーネル直接起動等", ram_mib:512, vcpu:1, max_ram_mib:2048, max_vcpu:4, disk_bus:"none", nic_model:"none", video:"none", firmware:"bios", usb:"none", pci:false, note:"TCG、カーネル直接起動が必要（-kernel）。QEMU virtにvirtioバスが無くディスク/NIC/画面なし、シリアルのみ" },
     ArchInfo { id:"or1k", label:"OpenRISC 1000（virt）", machine:"virt", cpu:"", firmware_label:"カーネル直接起動等", ram_mib:512, vcpu:1, max_ram_mib:2048, max_vcpu:4, disk_bus:"virtio", nic_model:"virtio", video:"virtio", firmware:"bios", usb:"xhci", pci:true, note:"TCG、カーネル直接起動が必要（-kernel、ブートファームウェア無し）" },
+    ArchInfo { id:"fmtowns", label:"FM TOWNS（MAME fmtowns）", machine:"fmtowns", cpu:"80386DX", firmware_label:"システムROM（持ち込み）", ram_mib:4, vcpu:1, max_ram_mib:6, max_vcpu:1, disk_bus:"scsi", nic_model:"none", video:"std", firmware:"bios", usb:"none", pci:false, note:"QEMUに無いためMAME fmtownsで実行。システムROMは著作権物のため未同梱（持ち込み必須）。CD-ROM/フロッピー/SCSI HDD、FM音源はホスト音声へ" },
 ];
 pub fn arch_info(id: &str) -> Option<&'static ArchInfo> {
     ARCHES.iter().find(|a| a.id == id)
@@ -196,6 +197,11 @@ pub fn arch_label(id: &str) -> String {
 /// runs under KVM on an x86_64 host.
 pub fn is_x86_family(arch: &str) -> bool {
     matches!(arch, "x86_64" | "i386")
+}
+
+/// FM TOWNS runs on bundled MAME, not QEMU (v0.11.0).
+pub fn is_fmtowns(arch: &str) -> bool {
+    arch == "fmtowns"
 }
 /// Arches with no boot firmware for ISO/disk: the guest only
 /// starts from a directly loaded kernel (-kernel). Starting
@@ -310,7 +316,8 @@ pub fn apply_arch_preset(def: &mut VmDef, arch: &str) -> Result<(), String> {
     def.firmware = info.firmware.into();
     def.video = info.video.into();
     def.usb = info.usb.into();
-    def.sound = "none".into();
+    // FM TOWNS keeps its FM/PCM sound (host audio out).
+    def.sound = if is_fmtowns(&def.arch) { "sb16".into() } else { "none".into() };
     // ppc/sparc64 OpenBIOS chokes on the unknown virtio-balloon
     // PCI device (real-OS verified): never attach it there.
     def.balloon = info.pci
@@ -332,7 +339,9 @@ pub fn apply_arch_preset(def: &mut VmDef, arch: &str) -> Result<(), String> {
         def.low_latency = false;
         def.hpet = false;
         def.parallel = "none".into(); // ISA parallel is x86-only
-        def.floppies.clear();
+        if info.id != "fmtowns" {
+            def.floppies.clear();
+        }
         def.usb_passthrough.clear();
     } else {
         def.machine = "pc".into();
@@ -349,6 +358,18 @@ pub fn apply_arch_preset(def: &mut VmDef, arch: &str) -> Result<(), String> {
     for d in &mut def.disks { d.bus = info.disk_bus.into(); }
     if def.nics.is_empty() { def.nics.push(NicDef::nat(info.nic_model)); }
     for n in &mut def.nics { n.model = info.nic_model.into(); }
+    if info.id == "fmtowns" {
+        // TOWNS standard shape: CD-ROM + 2 floppy drives ready,
+        // FM sound to the host output, boot CD first (TOWNS OS
+        // discs), then floppy, then SCSI HDD.
+        if def.cdroms.is_empty() { def.cdroms.push(String::new()); }
+        while def.floppies.len() < 2 {
+            def.floppies.push(FloppyDef { image: String::new(), write_protect: false });
+        }
+        def.boot_order = "cdrom,floppy,disk".into();
+        if def.audio_backend == "none" { def.audio_backend = "host".into(); }
+        def.guest_os = "fmtowns".into();
+    }
     def.normalize();
     Ok(())
 }
@@ -468,6 +489,11 @@ pub struct VmDef {
     // vms/<id>/parallel.log).
     pub icount: String,
     pub parallel: String,
+    // FM TOWNS (v0.11.0): media-library file name of the ROM
+    // zip (fmtowns.zip / ROMS.zip). The ROM itself is a
+    // copyrighted Fujitsu work and is never bundled; empty
+    // means "not brought in yet" and start refuses clearly.
+    pub towns_rom: String,
 }
 
 /// A new VM with sensible defaults (2 vCPU, 2 GiB, one 16 GiB virtio
@@ -553,6 +579,7 @@ pub fn new_default(id: u32, name: &str) -> VmDef {
         kernel_append: String::new(),
         icount: "off".into(),
         parallel: "none".into(),
+        towns_rom: String::new(),
     }
 }
 
@@ -1071,6 +1098,7 @@ pub fn render_config(cfg: &Config) -> String {
         out.push_str(&format!("kernel_append={}\n", vm.kernel_append));
         out.push_str(&format!("icount={}\n", vm.icount));
         out.push_str(&format!("parallel={}\n", vm.parallel));
+        out.push_str(&format!("towns_rom={}\n", vm.towns_rom));
     }
     let mut templates: Vec<&TemplateDef> = cfg.templates.iter().collect();
     templates.sort_by(|a, b| a.slug.cmp(&b.slug));
@@ -1543,6 +1571,7 @@ const VM_KEYS: &[&str] = &[
     "kernel_append",
     "icount",
     "parallel",
+    "towns_rom",
 ];
 const TEMPLATE_KEYS: &[&str] = &["name", "file", "virtual_gib", "created"];
 /// Detailed keys whose absence means a legacy (v0.1.0) definition
@@ -1845,6 +1874,7 @@ pub fn parse_config_report(text: &str) -> ConfigReport {
                     "kernel_append" => vm.kernel_append = raw_value.trim().to_string(),
                     "icount" => vm.icount = value.to_string(),
                     "parallel" => vm.parallel = value.to_string(),
+                    "towns_rom" => vm.towns_rom = value.to_string(),
                     _ => {}
                 }
             }
@@ -2055,6 +2085,8 @@ pub struct Running {
     pub vcpu_tids: Vec<u32>,
     /// Actual VNC bind address chosen at start ("" = VNC off).
     pub vnc_bind: String,
+    /// FM TOWNS RFB bridge stop flag (None for QEMU VMs).
+    pub towns_stop: Option<Arc<AtomicBool>>,
 }
 
 pub struct Manager {
@@ -2248,6 +2280,9 @@ pub fn claim_def_media(def: &VmDef) -> Result<Vec<KeyGuard>, String> {
     if !def.iso.is_empty() && !names.contains(&def.iso) {
         names.push(def.iso.clone());
     }
+    if !def.towns_rom.is_empty() && !names.contains(&def.towns_rom) {
+        names.push(def.towns_rom.clone());
+    }
     for name in [&def.kernel, &def.initrd] {
         if !name.is_empty() && !names.contains(name) {
             names.push(name.clone());
@@ -2383,10 +2418,17 @@ pub fn disk_path(data_dir: &Path, id: u32) -> PathBuf {
 
 /// Disk 0 is disk.qcow2 (v0.1.0 name), disk 1 is disk2.qcow2, ...
 pub fn disk_path_for(data_dir: &Path, id: u32, index: usize) -> PathBuf {
+    disk_path_for_arch(data_dir, id, index, "x86_64")
+}
+
+/// FM TOWNS own disks are raw .hd images (MAME cannot open
+/// qcow2); every other arch keeps qcow2.
+pub fn disk_path_for_arch(data_dir: &Path, id: u32, index: usize, arch: &str) -> PathBuf {
+    let ext = if is_fmtowns(arch) { "hd" } else { "qcow2" };
     if index == 0 {
-        vm_dir(data_dir, id).join("disk.qcow2")
+        vm_dir(data_dir, id).join(format!("disk.{ext}"))
     } else {
-        vm_dir(data_dir, id).join(format!("disk{}.qcow2", index + 1))
+        vm_dir(data_dir, id).join(format!("disk{}.{ext}", index + 1))
     }
 }
 
@@ -3028,6 +3070,23 @@ pub fn validate_uploaded_image(path: &Path, filename: &str) -> Result<(String, u
     if media_kind(filename) == "kernel" {
         return Ok(("kernel".into(), size));
     }
+    // FM TOWNS media (ROM zip, CD cue/chd/bin, floppy d88,
+    // HDD hd/hdi): qemu-img cannot read these; MAME is the
+    // validator at start. ROM zips are checked for the
+    // required ROM names here so a wrong zip fails at upload.
+    {
+        let lower = filename.to_lowercase();
+        if media_kind(filename) == "rom" {
+            crate::towns::check_rom_zip(path)?;
+            return Ok(("rom".into(), size));
+        }
+        if [".cue", ".chd", ".toc", ".nrg", ".cdr", ".bin", ".hd", ".hdi", ".hdv", ".2mg"]
+            .iter()
+            .any(|e| lower.ends_with(e))
+        {
+            return Ok(("raw".into(), size));
+        }
+    }
     let (format, virtual_bytes, backing) =
         image_info_full(path).map_err(|e| format!("{filename} をイメージとして読めません: {e}"))?;
     if let Some(backing) = backing {
@@ -3122,7 +3181,7 @@ pub fn valid_floppy_filename(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '"' | '\''))
-        && [".img", ".ima", ".vfd"]
+        && [".img", ".ima", ".vfd", ".d88", ".d77", ".hdm", ".xdf", ".tfd", ".fdi", ".dsk", ".bin"]
             .iter()
             .any(|e| name.to_lowercase().ends_with(e))
 }
@@ -3130,8 +3189,21 @@ pub fn valid_floppy_filename(name: &str) -> bool {
 /// Standard floppy geometries only (720K / 1.2M / 1.44M / 2.88M).
 /// 1.2M (1,228,800B, 5.25" HD) is what FreeDOS/MS-DOS era
 /// installers also shipped (verified in the DOS checks).
+/// Raw floppy images must match a standard geometry; container
+/// formats (.d88/.hdm/.xdf etc., FM TOWNS) carry their own
+/// geometry, so only a sane size cap applies.
+pub fn valid_floppy_image(name: &str, bytes: u64) -> bool {
+    let lower = name.to_lowercase();
+    if [".d88", ".d77", ".hdm", ".xdf", ".tfd", ".fdi", ".dsk"]
+        .iter().any(|e| lower.ends_with(e))
+    {
+        return bytes > 0 && bytes <= 8 * 1024 * 1024;
+    }
+    valid_floppy_size(bytes)
+}
+
 pub fn valid_floppy_size(bytes: u64) -> bool {
-    matches!(bytes, 737_280 | 1_228_800 | 1_474_560 | 2_949_120)
+    matches!(bytes, 737_280 | 1_228_800 | 1_261_568 | 1_474_560 | 2_949_120)
 }
 
 /// ROM file names are embedded in a QEMU -device option string
@@ -3151,15 +3223,27 @@ pub fn valid_rom_filename(name: &str) -> bool {
 /// vmlinux / bzImage), or "".
 pub fn media_kind(name: &str) -> &'static str {
     let lower = name.to_lowercase();
-    if lower.ends_with(".iso") {
-        "iso"
-    } else if [".img", ".qcow2", ".vmdk", ".raw"]
+    if [".iso", ".cue", ".chd", ".toc", ".nrg", ".cdr", ".bin"]
         .iter()
         .any(|e| lower.ends_with(e))
     {
+        // .cue/.bin pairs and .chd are the usual FM TOWNS CD
+        // dumps; MAME reads them directly.
+        "iso"
+    } else if [".img", ".qcow2", ".vmdk", ".raw", ".hd", ".hdi", ".hdv", ".2mg"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
+        // .hd/.hdi are FM TOWNS (MAME) hard-disk images.
         "disk"
-    } else if [".ima", ".vfd"].iter().any(|e| lower.ends_with(e)) {
+    } else if [".ima", ".vfd", ".d88", ".d77", ".hdm", ".xdf", ".tfd", ".fdi", ".dsk"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
         "floppy"
+    } else if lower.ends_with(".zip") {
+        // ROM zip (FM TOWNS system ROM, bring-your-own).
+        "rom"
     } else if [".img.gz", ".iso.gz", ".qcow2.gz", ".vmdk.gz", ".raw.gz"]
         .iter()
         .any(|e| lower.ends_with(e))
@@ -3182,17 +3266,17 @@ pub fn media_kind(name: &str) -> &'static str {
 /// images/, ISO media to iso/ (the v0.1.0 layout, kept so existing
 /// libraries keep working).
 pub fn media_subdir(name: &str) -> &'static str {
-    if media_kind(name) == "iso" {
-        "iso"
-    } else {
-        "images"
+    match media_kind(name) {
+        "iso" => "iso",
+        "rom" => "roms",
+        _ => "images",
     }
 }
 
 /// Resolve a media file name to its path, searching images/ then
 /// iso/ (a .img uploaded by an older build may sit in iso/).
 pub fn media_path(data_dir: &Path, name: &str) -> Option<PathBuf> {
-    for sub in ["images", "iso"] {
+    for sub in ["images", "iso", "roms"] {
         let path = data_dir.join(sub).join(name);
         if path.exists() {
             return Some(path);
@@ -3208,7 +3292,11 @@ pub fn media_image_info(data_dir: &Path, name: &str) -> Result<(String, u64), St
     let path = media_path(data_dir, name).ok_or_else(|| {
         format!("イメージ {name} がありません（ストレージからアップロードしてください）")
     })?;
-    if media_kind(name) == "iso" {
+    if media_kind(name) == "iso"
+        || [".hd", ".hdi", ".hdv", ".2mg", ".chd"]
+            .iter()
+            .any(|e| name.to_lowercase().ends_with(e))
+    {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         return Ok(("raw".into(), size));
     }
@@ -3447,6 +3535,11 @@ pub fn apply_guest_preset(def: &mut VmDef, preset: &str) -> Result<(), String> {
             "dos", "bios", 1, 64, "ide", "ne2k_isa", "cirrus", "localtime", "none", "sb16",
             false,
         ),
+        // FM TOWNS (v0.11.0): MAME fmtowns, ROM bring-your-own.
+        "fmtowns" => (
+            "fmtowns", "bios", 1, 4, "scsi", "none", "std", "localtime", "none", "sb16",
+            false,
+        ),
         other => return Err(format!("不明なゲストOSプリセットです: {other}")),
     };
     if preset == "dos" {
@@ -3463,6 +3556,11 @@ pub fn apply_guest_preset(def: &mut VmDef, preset: &str) -> Result<(), String> {
             });
         }
         def.boot_order = "floppy,cdrom,disk".into();
+    }
+    if preset == "fmtowns" {
+        // Arch first (sets machine/floppies/CD/boot order/audio),
+        // then the generic fields below re-apply the same values.
+        apply_arch_preset(def, "fmtowns")?;
     }
     if matches!(preset, "tokios" | "sabaos") {
         // Always-on own-OS guests: watchdog on by default
@@ -3536,7 +3634,9 @@ pub fn apply_quick_size(def: &mut VmDef, size: &str) -> Result<(), String> {
 /// Guess the guest preset from a media file name (own-OS images).
 pub fn infer_guest_preset(media_name: &str) -> Option<&'static str> {
     let lower = media_name.to_lowercase();
-    if lower.contains("freedos") || lower.contains("msdos") || lower.contains("ms-dos")
+    if lower.contains("fmtowns") || lower.contains("towns") {
+        Some("fmtowns")
+    } else if lower.contains("freedos") || lower.contains("msdos") || lower.contains("ms-dos")
         || lower.contains("dos")
     {
         Some("dos")
@@ -4052,10 +4152,10 @@ pub fn validate_vm(vm_in: &VmDef, cfg: &Config, self_id: Option<u32>) -> Result<
         if vm.low_latency {
             return Err("低遅延プロファイルはx86_64ゲスト用です（他アーキはTCGで遅延保証不可）".into());
         }
-        if !vm.floppies.is_empty() && vm.arch != "i386" {
+        if !vm.floppies.is_empty() && !matches!(vm.arch.as_str(), "i386" | "fmtowns") {
             return Err(format!("{}ではフロッピーは使えません", arch.label));
         }
-        if vm.sound != "none" && vm.arch != "i386" {
+        if vm.sound != "none" && !matches!(vm.arch.as_str(), "i386" | "fmtowns") {
             return Err(format!("{}ではサウンドデバイス（hda/ac97/sb16）は使えません（noneにしてください。sb16はx86系のDOS用です）", arch.label));
         }
         if vm.firmware == "uefi" && !matches!(vm.arch.as_str(), "aarch64" | "arm" | "loongarch64" | "riscv64" | "i386") {
@@ -4090,6 +4190,8 @@ pub fn validate_vm(vm_in: &VmDef, cfg: &Config, self_id: Option<u32>) -> Result<
                 // hppa boots only from the onboard LSI SCSI;
                 // sh4 r2d only has the onboard IDE (CF) bus.
                 "hppa" => d.bus == "scsi",
+                // FM TOWNS HDD is the FMT-121 SCSI card only.
+                "fmtowns" => d.bus == "scsi",
                 "sh4" => d.bus == "ide",
                 "aarch64" | "arm" | "riscv64" | "riscv32" | "loongarch64"
                 | "xtensa" | "or1k" => matches!(d.bus.as_str(), "virtio" | "sata" | "scsi"),
@@ -4107,7 +4209,11 @@ pub fn validate_vm(vm_in: &VmDef, cfg: &Config, self_id: Option<u32>) -> Result<
             vm.sockets, vm.cores, vm.threads, vm.vcpu
         ));
     }
-    if !(16..=262144).contains(&vm.ram_mib) {
+    if vm.arch == "fmtowns" {
+        if !(1..=6).contains(&vm.ram_mib) {
+            return Err("FM TOWNSのメモリは1〜6MiBです（MAME fmtownsのRAMオプション。実機の増設上限相当）".into());
+        }
+    } else if !(16..=262144).contains(&vm.ram_mib) {
         return Err("メモリは16MiB〜256GiBにしてください（DOS等レガシーゲスト向けに下限16MiB）".into());
     }
     let host_total = host_mem_total_mib();
@@ -4119,6 +4225,25 @@ pub fn validate_vm(vm_in: &VmDef, cfg: &Config, self_id: Option<u32>) -> Result<
     }
     if vm.firmware != "bios" && vm.firmware != "uefi" {
         return Err("ファームウェアは bios/uefi のどちらかです".into());
+    }
+    if !vm.towns_rom.is_empty()
+        && (!valid_media_filename(&vm.towns_rom) || media_kind(&vm.towns_rom) != "rom")
+    {
+        return Err("FM TOWNSのROMはメディアライブラリの .zip ファイル名で指定してください（fmtowns.zip等）".into());
+    }
+    if vm.arch == "fmtowns" {
+        if vm.disks.len() > 5 {
+            return Err("FM TOWNSのSCSI HDDは最大5台です".into());
+        }
+        if vm.cdroms.len() > 1 {
+            return Err("FM TOWNSのCD-ROMドライブは1台です".into());
+        }
+        if !vm.serials.is_empty() {
+            return Err("FM TOWNSではシリアルポート設定は使えません（MAME側RS-232Cは未接続）".into());
+        }
+        if !vm.kernel.is_empty() || !vm.initrd.is_empty() {
+            return Err("FM TOWNSではカーネル直接起動は使えません".into());
+        }
     }
     if vm.vnc_external && !vm.vnc_enabled {
         return Err("外部VNCを許可するにはVNCコンソール自体を有効にしてください".into());
@@ -4317,7 +4442,7 @@ pub fn validate_vm(vm_in: &VmDef, cfg: &Config, self_id: Option<u32>) -> Result<
             "x86_64" | "i386" => matches!(nic.model.as_str(), "virtio" | "e1000" | "rtl8139" | "ne2k_isa" | "ne2k_pci"),
             "sparc" => nic.model == "lance",
             // NIC-less embedded boards / onboard-only NIC.
-            "rx" | "tricore" | "avr" | "hexagon" => nic.model == "none",
+            "rx" | "tricore" | "avr" | "hexagon" | "fmtowns" => nic.model == "none",
             "microblaze" => nic.model == "onboard",
             "m68k" | "s390x" => nic.model == "virtio",
             "sparc64" => matches!(nic.model.as_str(), "sunhme" | "e1000" | "rtl8139" | "virtio"),
@@ -4541,8 +4666,11 @@ pub fn validate_vm(vm_in: &VmDef, cfg: &Config, self_id: Option<u32>) -> Result<
     if !matches!(vm.sound.as_str(), "none" | "hda" | "ac97" | "sb16") {
         return Err("サウンドは none/hda/ac97/sb16 のどれかです（sb16はSound Blaster 16+PCスピーカー、DOS用）".into());
     }
-    if vm.sound == "sb16" && !is_x86_family(&vm.arch) {
+    if vm.sound == "sb16" && !is_x86_family(&vm.arch) && !is_fmtowns(&vm.arch) {
         return Err("sb16（ISA Sound Blaster 16）はx86系ゲストのみです".into());
+    }
+    if vm.arch == "fmtowns" && !matches!(vm.sound.as_str(), "none" | "sb16") {
+        return Err("FM TOWNSのサウンドは sb16（FM/PCM音源をホストへ）か none です".into());
     }
     if !matches!(vm.usb.as_str(), "none" | "uhci" | "ehci" | "xhci") {
         return Err("USBは none/uhci/ehci/xhci のどれかです".into());
@@ -4893,6 +5021,9 @@ fn reap_locked(mgr: &mut Manager) {
                 || status == "exit code 0";
             mgr.exited.push((id, status.clone(), clean));
             mgr.cd_media.remove(&id);
+            if let Some(stop) = &run.towns_stop {
+                stop.store(true, Ordering::Relaxed);
+            }
             let _ = std::fs::remove_file(&run.qmp_path);
             // Release host resources the guest held: TAPs and
             // VFIO-bound PCI devices return to the host.
@@ -5064,7 +5195,7 @@ pub fn disk_file_path(data_dir: &Path, def: &VmDef, index: usize) -> PathBuf {
     match def.disks.get(index) {
         Some(disk) if disk.is_attached() => media_path(data_dir, &disk.source)
             .unwrap_or_else(|| data_dir.join("images").join(&disk.source)),
-        _ => disk_path_for(data_dir, def.id, index),
+        _ => disk_path_for_arch(data_dir, def.id, index, &def.arch),
     }
 }
 
@@ -5095,6 +5226,18 @@ fn resolve_disk_sources(data_dir: &Path, def: &mut VmDef) -> Result<(), String> 
 }
 
 fn create_disk_file(path: &Path, size_gib: u32) -> Result<(), String> {
+    create_disk_file_arch(path, size_gib, "x86_64")
+}
+
+fn create_disk_file_arch(path: &Path, size_gib: u32, arch: &str) -> Result<(), String> {
+    if is_fmtowns(arch) {
+        // Sparse raw .hd for MAME.
+        let f = std::fs::File::create(path)
+            .map_err(|e| format!("FM TOWNS HDD作成失敗: {e}"))?;
+        f.set_len(size_gib as u64 * 1024 * 1024 * 1024)
+            .map_err(|e| format!("FM TOWNS HDD作成失敗: {e}"))?;
+        return Ok(());
+    }
     qemu_img(&[
         "create".into(),
         "-f".into(),
@@ -5102,6 +5245,53 @@ fn create_disk_file(path: &Path, size_gib: u32) -> Result<(), String> {
         path.to_string_lossy().into_owned(),
         format!("{size_gib}G"),
     ])?;
+    Ok(())
+}
+
+/// Copy a library image into a VM's own disk (qcow2 normally,
+/// raw .hd for FM TOWNS), growing to size_gib when larger.
+fn copy_source_to_own(
+    src: &Path,
+    dest: &Path,
+    size_gib: u32,
+    arch: &str,
+) -> Result<(), String> {
+    if is_fmtowns(arch) {
+        let lower = src.to_string_lossy().to_lowercase();
+        if lower.ends_with(".hd") || lower.ends_with(".hdi") || lower.ends_with(".raw")
+            || lower.ends_with(".img")
+        {
+            std::fs::copy(src, dest).map_err(|e| format!("HDDコピー失敗: {e}"))?;
+        } else {
+            qemu_img(&[
+                "convert".into(), "-O".into(), "raw".into(),
+                src.to_string_lossy().into_owned(),
+                dest.to_string_lossy().into_owned(),
+            ])?;
+        }
+        let cur = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        let want = size_gib as u64 * 1024 * 1024 * 1024;
+        if want > cur {
+            let f = std::fs::OpenOptions::new().write(true).open(dest)
+                .map_err(|e| format!("HDD拡大失敗: {e}"))?;
+            f.set_len(want).map_err(|e| format!("HDD拡大失敗: {e}"))?;
+        }
+        return Ok(());
+    }
+    qemu_img(&[
+        "convert".into(), "-O".into(), "qcow2".into(),
+        src.to_string_lossy().into_owned(),
+        dest.to_string_lossy().into_owned(),
+    ])?;
+    let (_fmt, virtual_bytes) = image_info(dest)?;
+    let virtual_gib = virtual_gib_ceil(virtual_bytes)?;
+    if size_gib > virtual_gib {
+        qemu_img(&[
+            "resize".into(),
+            dest.to_string_lossy().into_owned(),
+            format!("{size_gib}G"),
+        ])?;
+    }
     Ok(())
 }
 
@@ -5134,7 +5324,7 @@ pub fn create_vm(mut def: VmDef) -> Result<VmDef, String> {
         if disk.is_attached() {
             continue;
         }
-        if disk_path_for(&data_dir, def.id, i).exists() {
+        if disk_path_for_arch(&data_dir, def.id, i, &def.arch).exists() {
             return Err(format!(
                 "VM {}のディスク{}が既にあります（削除してから作り直してください）",
                 def.id,
@@ -5148,31 +5338,14 @@ pub fn create_vm(mut def: VmDef) -> Result<VmDef, String> {
             if disk.is_attached() {
                 continue;
             }
-            let path = disk_path_for(&data_dir, def.id, i);
+            let path = disk_path_for_arch(&data_dir, def.id, i, &def.arch);
             if disk.copy_source && !disk.source.is_empty() {
-                // Copy semantics: convert the library image into the
-                // VM's own qcow2; the library file is preserved.
                 let src = media_path(&data_dir, &disk.source)
                     .ok_or_else(|| format!("イメージ {} がありません", disk.source))?;
-                qemu_img(&[
-                    "convert".into(),
-                    "-O".into(),
-                    "qcow2".into(),
-                    src.to_string_lossy().into_owned(),
-                    path.to_string_lossy().into_owned(),
-                ])?;
-                created_files.push(path.clone());
-                let (_fmt, virtual_bytes) = image_info(&path)?;
-                let virtual_gib = virtual_gib_ceil(virtual_bytes)?;
-                if disk.size_gib > virtual_gib {
-                    qemu_img(&[
-                        "resize".into(),
-                        path.to_string_lossy().into_owned(),
-                        format!("{}G", disk.size_gib),
-                    ])?;
-                }
+                copy_source_to_own(&src, &path, disk.size_gib, &def.arch)?;
+                created_files.push(path);
             } else {
-                create_disk_file(&path, disk.size_gib)?;
+                create_disk_file_arch(&path, disk.size_gib, &def.arch)?;
                 created_files.push(path);
             }
         }
@@ -5211,6 +5384,9 @@ pub fn create_vm(mut def: VmDef) -> Result<VmDef, String> {
 /// (grown to the configured size if larger), any extra disks are
 /// fresh qcow2 files.
 pub fn clone_template(slug: &str, mut def: VmDef) -> Result<VmDef, String> {
+    if is_fmtowns(&def.arch) {
+        return Err("FM TOWNSはテンプレートから作成できません（HDDはraw .hd形式のため。通常作成でHDDイメージを接続/コピーしてください）".into());
+    }
     let _guard = claim_vm(def.id, "creating")?;
     let _template_guard = claim_key(&format!("template:{slug}"))?;
     check_ram_ack()?;
@@ -5253,13 +5429,13 @@ pub fn clone_template(slug: &str, mut def: VmDef) -> Result<VmDef, String> {
         if disk.is_attached() {
             continue;
         }
-        if disk_path_for(&data_dir, def.id, i).exists() {
+        if disk_path_for_arch(&data_dir, def.id, i, &def.arch).exists() {
             return Err(format!("VM {}のディスク{}が既にあります", def.id, i + 1));
         }
     }
     let mut created_files: Vec<PathBuf> = Vec::new();
     let build = |created_files: &mut Vec<PathBuf>| -> Result<(), String> {
-        let disk0 = disk_path_for(&data_dir, def.id, 0);
+        let disk0 = disk_path_for_arch(&data_dir, def.id, 0, &def.arch);
         // Convert (not copy): the clone gets its own allocation and
         // no backing-file tie to the template.
         qemu_img(&[
@@ -5281,7 +5457,7 @@ pub fn clone_template(slug: &str, mut def: VmDef) -> Result<VmDef, String> {
             if disk.is_attached() {
                 continue;
             }
-            let path = disk_path_for(&data_dir, def.id, i);
+            let path = disk_path_for_arch(&data_dir, def.id, i, &def.arch);
             if disk.copy_source && !disk.source.is_empty() {
                 let src = media_path(&data_dir, &disk.source)
                     .ok_or_else(|| format!("イメージ {} がありません", disk.source))?;
@@ -5371,7 +5547,7 @@ pub fn edit_vm(mut def: VmDef) -> Result<VmDef, String> {
     check_cdroms_exist(&data_dir, &def)?;
     let _media_guards = claim_def_media(&def)?;
     for (i, disk) in def.disks.iter().enumerate() {
-        let path = disk_path_for(&data_dir, def.id, i);
+        let path = disk_path_for_arch(&data_dir, def.id, i, &def.arch);
         match old.disks.get(i) {
             Some(old_disk) => {
                 // Shrink is only meaningless for the VM's own disk
@@ -5423,7 +5599,7 @@ pub fn edit_vm(mut def: VmDef) -> Result<VmDef, String> {
                  staged_swaps: &mut Vec<(PathBuf, PathBuf)>|
      -> Result<(), String> {
         for (i, disk) in def.disks.iter().enumerate() {
-            let path = disk_path_for(&data_dir, def.id, i);
+            let path = disk_path_for_arch(&data_dir, def.id, i, &def.arch);
             let old_disk = old.disks.get(i);
             if disk.is_attached() {
                 continue;
@@ -5435,22 +5611,7 @@ pub fn edit_vm(mut def: VmDef) -> Result<VmDef, String> {
                 // a failed convert never destroys the current disk.
                 let tmp = unique_tmp_path(path.parent().unwrap_or(&data_dir), "disk");
                 let _ = std::fs::remove_file(&tmp);
-                qemu_img(&[
-                    "convert".into(),
-                    "-O".into(),
-                    "qcow2".into(),
-                    src.to_string_lossy().into_owned(),
-                    tmp.to_string_lossy().into_owned(),
-                ])?;
-                let (_fmt, virtual_bytes) = image_info(&tmp)?;
-                let virtual_gib = virtual_gib_ceil(virtual_bytes)?;
-                if disk.size_gib > virtual_gib {
-                    qemu_img(&[
-                        "resize".into(),
-                        tmp.to_string_lossy().into_owned(),
-                        format!("{}G", disk.size_gib),
-                    ])?;
-                }
+                copy_source_to_own(&src, &tmp, disk.size_gib, &def.arch)?;
                 if old_disk.is_none() {
                     // No existing disk to protect: install directly.
                     std::fs::rename(&tmp, &path)
@@ -5463,20 +5624,26 @@ pub fn edit_vm(mut def: VmDef) -> Result<VmDef, String> {
             }
             match old_disk {
                 None => {
-                    create_disk_file(&path, disk.size_gib)?;
+                    create_disk_file_arch(&path, disk.size_gib, &def.arch)?;
                     added_files.push(path);
                 }
                 Some(old_disk) if !old_disk.source.is_empty() => {
-                    // Was attached, now a fresh own disk.
-                    create_disk_file(&path, disk.size_gib)?;
+                    create_disk_file_arch(&path, disk.size_gib, &def.arch)?;
                     added_files.push(path);
                 }
                 Some(old_disk) if disk.size_gib > old_disk.size_gib => {
-                    qemu_img(&[
-                        "resize".into(),
-                        path.to_string_lossy().into_owned(),
-                        format!("{}G", disk.size_gib),
-                    ])?;
+                    if is_fmtowns(&def.arch) {
+                        let f = std::fs::OpenOptions::new().write(true).open(&path)
+                            .map_err(|e| format!("HDD拡大失敗: {e}"))?;
+                        f.set_len(disk.size_gib as u64 * 1024 * 1024 * 1024)
+                            .map_err(|e| format!("HDD拡大失敗: {e}"))?;
+                    } else {
+                        qemu_img(&[
+                            "resize".into(),
+                            path.to_string_lossy().into_owned(),
+                            format!("{}G", disk.size_gib),
+                        ])?;
+                    }
                 }
                 _ => {}
             }
@@ -5530,14 +5697,15 @@ pub fn edit_vm(mut def: VmDef) -> Result<VmDef, String> {
     // Library images themselves are never deleted here.
     for i in def.disks.len()..old.disks.len() {
         if old.disks[i].source.is_empty() {
-            let _ = std::fs::remove_file(disk_path_for(&data_dir, def.id, i));
+            let _ = std::fs::remove_file(disk_path_for_arch(&data_dir, def.id, i, &def.arch));
+            let _ = std::fs::remove_file(disk_path_for_arch(&data_dir, def.id, i, &old.arch));
         }
     }
     for (i, disk) in def.disks.iter().enumerate() {
         if disk.is_attached() {
             if let Some(old_disk) = old.disks.get(i) {
                 if old_disk.source.is_empty() {
-                    let _ = std::fs::remove_file(disk_path_for(&data_dir, def.id, i));
+                    let _ = std::fs::remove_file(disk_path_for_arch(&data_dir, def.id, i, &def.arch));
                 }
             }
         }
@@ -5765,6 +5933,193 @@ pub fn start_vm_watchdog(id: u32) -> Result<String, String> {
     start_vm_inner(id)
 }
 
+
+/// FM TOWNS start (v0.11.0): bundled MAME fmtowns, headless,
+/// screen/input bridged to the usual internal VNC port by
+/// crate::towns. ROM is bring-your-own; missing ROM refuses
+/// with guidance instead of a black screen.
+fn start_towns_vm(
+    id: u32,
+    def: &VmDef,
+    data_dir: &Path,
+    vnc_bind: &str,
+) -> Result<String, String> {
+    if def.towns_rom.is_empty() {
+        return Err(
+            "FM TOWNSのシステムROMが未設定です。ROMは著作権物のためYadoOSに同梱していません。Web GUIの「イメージ」からROMセットzip（fmtowns.zip等、または互換ROMのROMS.zip）をアップロードし、VM設定の「FM TOWNS ROM」で選んでください（必要なROM: fmt_sys.rom / fmt_dos.rom / fmt_fnt.rom / fmt_dic.rom）"
+                .into(),
+        );
+    }
+    let rom_zip = media_path(data_dir, &def.towns_rom).ok_or_else(|| {
+        format!(
+            "FM TOWNS ROM {} がありません（Web GUIの「イメージ」からアップロードしてください）",
+            def.towns_rom
+        )
+    })?;
+    let dir = vm_dir(data_dir, id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("VMフォルダ作成失敗: {e}"))?;
+    let rompath = dir.join("roms");
+    crate::towns::extract_rom_zip(&rom_zip, &rompath)?;
+    check_cdroms_exist(data_dir, def)?;
+    for i in 0..def.disks.len() {
+        let path = disk_file_path(data_dir, def, i);
+        if !path.exists() {
+            return Err(format!(
+                "VM {id}のHDD{}がありません: {}（ストレージからアップロード/接続し直してください）",
+                i + 1,
+                path.display()
+            ));
+        }
+        let lower = path.to_string_lossy().to_lowercase();
+        if !(lower.ends_with(".hd") || lower.ends_with(".hdi") || lower.ends_with(".chd")
+            || lower.ends_with(".hdv") || lower.ends_with(".2mg"))
+        {
+            return Err(format!(
+                "FM TOWNSのHDD{}は .hd/.hdi/.chd 形式にしてください（現在: {}。qcow2はMAMEで開けません）",
+                i + 1,
+                path.display()
+            ));
+        }
+    }
+    for floppy in &def.floppies {
+        if !floppy.image.is_empty()
+            && !data_dir.join("floppy").join(&floppy.image).exists()
+        {
+            return Err(format!(
+                "フロッピーイメージ {} がありません（ストレージからアップロード/作成してください）",
+                floppy.image
+            ));
+        }
+    }
+    let audio_on = def.sound != "none" && def.audio_backend != "none";
+    if audio_on && alsa_card_numbers().is_empty() {
+        return Err(
+            "ホストにサウンドカードがありません（音声出力先を「なし」にするか、オンボード/USBオーディオを接続してください）"
+                .into(),
+        );
+    }
+    // Bridge dir (tmpfs): frame/input/lua.
+    let bridge = crate::towns::bridge_dir(id);
+    let _ = std::fs::remove_dir_all(&bridge);
+    std::fs::create_dir_all(&bridge).map_err(|e| format!("ブリッジフォルダ作成失敗: {e}"))?;
+    std::fs::write(bridge.join("input.txt"), "")
+        .map_err(|e| format!("ブリッジ入力作成失敗: {e}"))?;
+    std::fs::write(bridge.join("bridge.lua"), crate::towns::bridge_lua(&bridge))
+        .map_err(|e| format!("ブリッジLua作成失敗: {e}"))?;
+    let cfg_dir = dir.join("mame-cfg");
+    let nvram_dir = dir.join("mame-nvram");
+    let _ = std::fs::create_dir_all(&cfg_dir);
+    let _ = std::fs::create_dir_all(&nvram_dir);
+
+    let mut args: Vec<String> = vec![
+        "fmtowns".into(),
+        "-rompath".into(), rompath.to_string_lossy().into_owned(),
+        "-cfg_directory".into(), cfg_dir.to_string_lossy().into_owned(),
+        "-nvram_directory".into(), nvram_dir.to_string_lossy().into_owned(),
+        "-skip_gameinfo".into(),
+        "-video".into(), "none".into(),
+        "-noswitchres".into(),
+        "-sound".into(), if audio_on { "sdl".into() } else { "none".into() },
+        "-ramsize".into(), format!("{}M", def.ram_mib.clamp(1, 6)),
+        "-autoboot_script".into(), bridge.join("bridge.lua").to_string_lossy().into_owned(),
+    ];
+    if let Some(cd) = def.cdroms.first() {
+        if !cd.is_empty() {
+            let path = media_path(data_dir, cd)
+                .unwrap_or_else(|| data_dir.join("iso").join(cd));
+            args.push("-cdrom".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
+    }
+    for (i, floppy) in def.floppies.iter().take(2).enumerate() {
+        if !floppy.image.is_empty() {
+            args.push(format!("-flop{}", i + 1));
+            args.push(
+                data_dir.join("floppy").join(&floppy.image)
+                    .to_string_lossy().into_owned(),
+            );
+        }
+    }
+    if !def.disks.is_empty() {
+        args.push("-scsislot".into());
+        args.push("fmt121".into());
+        for i in 0..def.disks.len().min(5) {
+            args.push(format!("-hard{}", i + 1));
+            args.push(disk_file_path(data_dir, def, i).to_string_lossy().into_owned());
+        }
+    }
+    let log_path = dir.join("qemu.log");
+    let log_file = std::fs::File::create(&log_path)
+        .map_err(|e| format!("MAMEログ作成失敗: {e}"))?;
+    let log_file2 = log_file.try_clone()
+        .map_err(|e| format!("MAMEログ作成失敗: {e}"))?;
+    crate::state::log_line(format!(
+        "[vm] VM {} {} starting FM TOWNS (MAME fmtowns, {} MiB)",
+        def.id, def.name, def.ram_mib
+    ));
+    let child = Command::new("/usr/bin/mame")
+        .args(&args)
+        .env("SDL_VIDEODRIVER", "dummy")
+        .env("SDL_AUDIODRIVER", if audio_on { "alsa" } else { "dummy" })
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(log_file)
+        .stderr(log_file2)
+        .spawn()
+        .map_err(|e| format!("MAME起動失敗: {e}（/usr/bin/mame がありません）"))?;
+    let pid = child.id();
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut mgr = manager().lock().unwrap();
+        mgr.running.insert(id, Running {
+            child,
+            qmp_path: PathBuf::new(),
+            started: crate::state::unix_now(),
+            accel: "mame".into(),
+            pinned_cores: Vec::new(),
+            vcpu_tids: Vec::new(),
+            vnc_bind: vnc_bind.to_string(),
+            towns_stop: Some(stop.clone()),
+        });
+        let mut media = def.cdroms.clone();
+        media.resize(1, String::new());
+        mgr.cd_media.insert(id, media);
+        let wd = mgr.watchdog.entry(id).or_default();
+        wd.running_since = crate::state::unix_now();
+        wd.health_fails = 0;
+    }
+    if def.vnc_enabled {
+        crate::towns::spawn_rfb_server(
+            id,
+            def.vnc_internal_port(),
+            crate::web::pin(),
+            stop,
+        );
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    if !is_running(id) {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let tail: String = log.trim().chars().rev().take(500)
+            .collect::<String>().chars().rev().collect();
+        return Err(format!("MAMEが起動直後に終了しました: {tail}"));
+    }
+    Ok(format!(
+        "VM {} {} を起動しました（FM TOWNS / MAME fmtowns, pid={}{}）",
+        def.id, def.name, pid,
+        if def.vnc_enabled && def.vnc_external {
+            format!("、外部VNC有効（{}:{}）", vnc_bind, def.vnc_port())
+        } else if def.vnc_enabled {
+            format!("、コンソールはWeb GUI/本体内蔵（VNCはlocalhost:{}のみ）", def.vnc_port())
+        } else {
+            "、VNC無効".to_string()
+        }
+    ))
+}
+
+fn is_towns_running(id: u32) -> bool {
+    get_vm(id).map(|d| is_fmtowns(&d.arch)).unwrap_or(false) && is_running(id)
+}
+
 fn start_vm_inner(id: u32) -> Result<String, String> {
     let mut degradations: Vec<String> = Vec::new();
     let data_dir = data_dir();
@@ -5782,6 +6137,9 @@ fn start_vm_inner(id: u32) -> Result<String, String> {
     } else {
         String::new()
     };
+    if is_fmtowns(&def.arch) {
+        return start_towns_vm(id, &def, &data_dir, &vnc_bind);
+    }
     // Low-latency guard: refuse to start into RAM overcommit, and
     // resolve pinning up front so failure is clear, not silent.
     let pin_cores = if def.low_latency || !def.cpu_pin.trim().is_empty() {
@@ -6865,6 +7223,7 @@ floppy.image, size
                 pinned_cores: Vec::new(),
                 vcpu_tids: Vec::new(),
                 vnc_bind: vnc_bind.clone(),
+                towns_stop: None,
             },
         );
         let mut media = def.cdroms.clone();
@@ -7008,6 +7367,11 @@ pub fn shutdown_vm(id: u32) -> Result<String, String> {
 }
 
 fn shutdown_vm_inner(id: u32) -> Result<String, String> {
+    if is_towns_running(id) {
+        crate::towns::send_input(id, "exit");
+        watchdog_mark_intentional(id);
+        return Ok(format!("VM {id}（FM TOWNS）に終了を送りました"));
+    }
     qmp_timeout(
         id,
         "{\"execute\":\"system_powerdown\"}",
@@ -7020,6 +7384,10 @@ fn shutdown_vm_inner(id: u32) -> Result<String, String> {
 
 pub fn reboot_vm(id: u32) -> Result<String, String> {
     let _guard = claim_vm(id, "reboot")?;
+    if is_towns_running(id) {
+        crate::towns::send_input(id, "reset");
+        return Ok(format!("VM {id}（FM TOWNS）をリセットしました"));
+    }
     qmp_timeout(id, "{\"execute\":\"system_reset\"}", Duration::from_secs(5))?;
     Ok(format!("VM {id}をリセットしました"))
 }
@@ -7035,7 +7403,11 @@ fn force_stop_vm_inner(id: u32) -> Result<String, String> {
         return Err(format!("VM {id}は稼働していません"));
     }
     watchdog_mark_intentional(id);
-    let _ = qmp_timeout(id, "{\"execute\":\"quit\"}", Duration::from_secs(5));
+    if is_towns_running(id) {
+        crate::towns::send_input(id, "exit");
+    } else {
+        let _ = qmp_timeout(id, "{\"execute\":\"quit\"}", Duration::from_secs(5));
+    }
     for _ in 0..50 {
         if !is_running(id) {
             crate::sys::sync_disks();
@@ -7062,7 +7434,7 @@ fn force_stop_vm_inner(id: u32) -> Result<String, String> {
         // snapshot rollback etc. must not proceed on an open qcow2
         // (audit v0.5.3 C-M1).
         return Err(format!(
-            "VM {id}を強制停止できませんでした（QEMUがまだ稼働しています）"
+            "VM {id}を強制停止できませんでした（プロセスがまだ稼働しています）"
         ));
     }
     Ok(format!("VM {id}を強制停止しました（SIGKILL）"))
@@ -7074,7 +7446,7 @@ fn force_stop_vm_inner(id: u32) -> Result<String, String> {
 pub fn resend_vnc_password(pin: &str) {
     for st in statuses()
         .iter()
-        .filter(|s| s.running && s.def.vnc_enabled)
+        .filter(|s| s.running && s.def.vnc_enabled && !is_fmtowns(&s.def.arch))
     {
         let cmd = format!(
             "{{\"execute\":\"set_password\",\"arguments\":{{\"protocol\":\"vnc\",\"password\":{}}}}}",
@@ -7140,17 +7512,28 @@ pub fn set_vnc_password(id: u32, new_password: Option<&str>) -> Result<String, S
 
 pub fn pause_vm(id: u32) -> Result<String, String> {
     let _guard = claim_vm(id, "pause")?;
+    if is_towns_running(id) {
+        crate::towns::send_input(id, "pause");
+        return Ok(format!("VM {id}（FM TOWNS）を一時停止しました"));
+    }
     qmp_timeout(id, "{\"execute\":\"stop\"}", Duration::from_secs(10))?;
     Ok(format!("VM {id}を一時停止しました"))
 }
 
 pub fn resume_vm(id: u32) -> Result<String, String> {
     let _guard = claim_vm(id, "resume")?;
+    if is_towns_running(id) {
+        crate::towns::send_input(id, "resume");
+        return Ok(format!("VM {id}（FM TOWNS）を再開しました"));
+    }
     qmp_timeout(id, "{\"execute\":\"cont\"}", Duration::from_secs(10))?;
     Ok(format!("VM {id}を再開しました"))
 }
 
 pub fn vm_qmp_status(id: u32) -> Option<String> {
+    if is_towns_running(id) {
+        return Some("running".into());
+    }
     let ret = qmp_timeout(id, "{\"execute\":\"query-status\"}", Duration::from_secs(5)).ok()?;
     ret.get("status")
         .and_then(|s| s.as_str())
@@ -7271,6 +7654,9 @@ pub fn autostart_all() {
 /// Live screenshot via QMP screendump (PPM), converted to BMP for
 /// the browser. Returns BMP bytes.
 pub fn screenshot_bmp(id: u32) -> Result<Vec<u8>, String> {
+    if get_vm(id).map(|d| is_fmtowns(&d.arch)).unwrap_or(false) {
+        return crate::towns::frame_bmp(id);
+    }
     static SHOT_COUNTER: AtomicU64 = AtomicU64::new(0);
     let shot_n = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ppm_path = format!(
@@ -7371,6 +7757,24 @@ pub fn ppm_to_bmp(ppm: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Send a named key (or typed text) to the guest via QMP send-key.
 pub fn send_key(id: u32, key: &str) -> Result<String, String> {
+    if is_towns_running(id) {
+        let field = match key {
+            "enter" => "RETURN", "esc" => "ESC", "tab" => "Tab",
+            "space" => "Space", "backspace" => "Backspace",
+            "up" => "Up", "down" => "Down", "left" => "Left", "right" => "Right",
+            "f1" => "PF1", "f2" => "PF2", "f4" => "PF4", "f8" => "PF8",
+            "f12" => "PF12", "delete" => "削除",
+            "ctrl-alt-del" => {
+                crate::towns::send_input(id, "reset");
+                return Ok(format!("VM {id}（FM TOWNS）をリセットしました"));
+            }
+            other => return Err(format!("FM TOWNSでは未対応のキーです: {other}")),
+        };
+        crate::towns::send_input(id, &format!("key {field} 1"));
+        std::thread::sleep(Duration::from_millis(60));
+        crate::towns::send_input(id, &format!("key {field} 0"));
+        return Ok(format!("VM {id}にキー {key} を送りました"));
+    }
     let keys: Vec<&str> = match key {
         "ctrl-alt-del" => vec!["ctrl", "alt", "delete"],
         "ctrl-alt-f1" => vec!["ctrl", "alt", "f1"],
@@ -7406,6 +7810,14 @@ pub fn send_key(id: u32, key: &str) -> Result<String, String> {
 
 /// Type ASCII text into the guest (US layout qcodes).
 pub fn send_text(id: u32, text: &str) -> Result<String, String> {
+    if is_towns_running(id) {
+        if text.chars().count() > 256 {
+            return Err("送信テキストは256文字までです".into());
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+        crate::towns::send_input(id, &format!("text {clean}"));
+        return Ok(format!("VM {id}にテキストを送りました"));
+    }
     if text.chars().count() > 256 {
         return Err("送信テキストは256文字までです".into());
     }
@@ -7462,6 +7874,9 @@ pub struct Snapshot {
 fn snapshot_disk(id: u32) -> Result<(PathBuf, bool), String> {
     let data_dir = data_dir();
     let def = get_vm(id).ok_or_else(|| format!("VM {id}がありません"))?;
+    if is_fmtowns(&def.arch) {
+        return Ok((disk_file_path(&data_dir, &def, 0), false));
+    }
     let disk0 = def
         .disks
         .first()
@@ -7514,6 +7929,9 @@ pub fn parse_snapshot_list(text: &str) -> Vec<Snapshot> {
 /// whose rollback would desync the other disks.
 fn snapshot_scope_check(id: u32, allow_delete: bool) -> Result<(PathBuf, bool), String> {
     let def = get_vm(id).ok_or_else(|| format!("VM {id}がありません"))?;
+    if is_fmtowns(&def.arch) {
+        return Err("FM TOWNSでは内部スナップショットは使えません（HDDがraw .hd形式のため。バックアップを使ってください）".into());
+    }
     if def.disks.len() > 1 && !allow_delete {
         return Err(format!(
             "VM {id} はディスクが{}台あるためスナップショットを作成/復元できません（対象はディスク1のみで、他ディスクと不整合になります）",
@@ -7772,7 +8190,10 @@ pub fn list_iso() -> Vec<MediaFile> {
 pub fn list_media_all() -> Vec<MediaFile> {
     let data_dir = data_dir();
     let mut out = list_media(&data_dir.join("images"));
-    for m in list_media(&data_dir.join("iso")) {
+    for m in list_media(&data_dir.join("iso"))
+        .into_iter()
+        .chain(list_media(&data_dir.join("roms")))
+    {
         if !out.iter().any(|o| o.name == m.name) {
             out.push(m);
         }
@@ -8210,11 +8631,14 @@ pub fn change_floppy(id: u32, unit: usize, image: &str) -> Result<String, String
             return Err(format!("フロッピーイメージ {image} がありません"));
         }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if !valid_floppy_size(size) {
+        if !valid_floppy_image(image, size) {
             return Err(format!(
-                "フロッピーイメージ {image} のサイズが標準ジオメトリではありません（{size}バイト。720K/1.44M/2.88Mのみ）"
+                "フロッピーイメージ {image} のサイズが標準ジオメトリではありません（{size}バイト。720K/1.2M/1232K/1.44M/2.88M、.d88等は8MiBまで）"
             ));
         }
+    }
+    if is_towns_running(id) {
+        return Err("FM TOWNS稼働中のフロッピー交換は未対応です（停止してから設定で交換してください）".into());
     }
     let _guard = claim_vm(id, "floppy")?;
     let running = is_running(id);
@@ -8303,6 +8727,9 @@ pub fn change_floppy(id: u32, unit: usize, image: &str) -> Result<String, String
 /// hot-swapped while running, limited by free controller
 /// ports.
 pub fn cd_units(def: &VmDef) -> usize {
+    if is_fmtowns(&def.arch) {
+        return 1;
+    }
     match cd_bus_for_arch(&def.arch) {
         "none" => 0,
         "scsi-legacy" => def.cdroms.len(),
@@ -8433,6 +8860,9 @@ fn hmp_cd_swap(id: u32, unit: usize, path: Option<&Path>) -> Result<(), String> 
 pub fn change_cd(id: u32, unit: usize, image: &str) -> Result<String, String> {
     if unit > 1 {
         return Err("CD/DVDユニットは0か1です".into());
+    }
+    if is_towns_running(id) {
+        return Err("FM TOWNS稼働中のCD交換は未対応です（停止してから設定で交換してください）".into());
     }
     let data_dir = data_dir();
     if !image.is_empty() {
@@ -10385,8 +10815,9 @@ created=42
     #[test]
     fn multiarch_expansion_presets_and_refusals() {
         let cfg = Config::default();
-        // 27 guest arches: x86_64 + 13 (v0.8.0) + 13 new.
-        assert_eq!(ARCHES.len(), 27);
+        // 28 guest arches: 27 (v0.10.0) + FM TOWNS (v0.11.0, MAME).
+        assert_eq!(ARCHES.len(), 28);
+        assert!(arch_info("fmtowns").is_some());
         for id in ["i386", "riscv32", "mipsel", "mips64el", "hppa", "sh4",
                    "microblaze", "xtensa", "rx", "tricore", "avr",
                    "hexagon", "or1k"] {

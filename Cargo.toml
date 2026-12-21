@@ -1,6 +1,6 @@
 [package]
 name = "yadoos"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 description = "Virtualization-specialized custom OS userland: PID 1 init + QEMU/KVM supervision via QMP + DCUI-style console GUI + web GUI"
 license = "MIT"

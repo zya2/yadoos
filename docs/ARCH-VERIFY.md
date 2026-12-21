@@ -313,3 +313,25 @@ initramfs 177,984,831バイト、ISO 205,877,248バイト
 同梱qemu-system-*は27本。`scripts/test-multiarch.py` は
 全26アーキ（x86_64除く）＋qcow2スナップショットで27/27合格、
 `cargo test` 107件合格。
+
+## FM TOWNS（v0.11.0、MAME fmtowns）
+
+QEMUにFM TOWNS機種が無いため、同梱MAME 0.285のfmtowns
+ドライバで実行する28種目のゲスト。システムROMは著作権物の
+ため未同梱（持ち込み）。検証は互換ROM FreeTOWNS
+（ROMS.zip、検証用に取得、リポジトリ・成果物には含めない）
+で行った。
+
+| 項目 | 結果 |
+|---|---|
+| ROMなし起動 | MAMEが `fmt_sys.rom NOT FOUND` 等を出し exit 2。YadoOS側は起動前に案内付きエラーで拒否（黒画面にしない） |
+| ROM zip検証 | 不足ROM名を挙げてアップロード拒否。deflate/stored、fmtowns/接頭辞、大文字名対応 |
+| 画面表示 | FreeTOWNSで800x440フレーム取得、互換ROM警告画面を表示（docs/fmtowns-freetowns.png）。Lua `screen:pixels()` → 自前RFBサーバ → 既存VNCコンソール |
+| 入力 | ioportフィールド列挙済み（キーボード/PF1-20/パッド/マウス）。RFBキー・マウス→Luaブリッジ |
+| メディア | CD .iso/.cue/.chd、フロッピー .d88等、SCSI HDD（-scsislot fmt121 -hard1、.hd）接続経路実装 |
+| 音声 | SDL ALSA経路（-sound sdl）。実機音声出力は未検証 |
+| 実ROM/実TOWNS OS | **未検証**（入手できないため）。互換ROMは実機ROMと異なり全ソフト動作は保証されない |
+
+注意: Alpine GroovyMAMEは `-video soft`＋SDL dummyで
+switchres probingにハングするため `-video none -noswitchres`
+必須。RAMオプションは1M/2M/3M/4M/5M/6Mのみ。

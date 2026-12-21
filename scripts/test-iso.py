@@ -31,7 +31,7 @@ Client, check, csrf_of, find_qemu, flash_of, wait_for = (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 
 
 def xorriso_cmd():
@@ -72,7 +72,7 @@ def make_test_iso(iso, work):
 def boot(work, tag, firmware, cd=None, usb=None, disks=()):
     serial_log = work / f"serial-{tag}.log"
     monitor = work / f"monitor-{tag}.sock"
-    args = [find_qemu(), "-machine", "pc", "-m", "2048", "-smp", "2"]
+    args = [find_qemu(), "-machine", "pc", "-m", "4096", "-smp", "2"]
     if firmware == "uefi":
         ovmf_dirs = [Path("/usr/share/OVMF"),
                      Path.home() / "workspace/.tools-root/usr/share/OVMF"]

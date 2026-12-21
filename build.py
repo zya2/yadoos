@@ -51,7 +51,7 @@ ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 CACHE = BUILD / "cache"
 ROOTFS = BUILD / "rootfs"
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 
 # build.py VERSION and Cargo.toml must agree (the binary reports
 # CARGO_PKG_VERSION; the ISO marker / starter names come from here).
@@ -118,7 +118,29 @@ PACKAGES = [
     # Management-plane firewall (v0.6.0 NIC roles): nftables
     # drops Web/VNC/API ports on VM-network NICs and guest taps.
     "nftables",
+    # v0.11.0 FM TOWNS guest: MAME (fmtowns driver) runtime libs.
+    # The mame binary itself comes from Alpine edge/testing (see
+    # MAME_APK below; v3.25 has no mame package). Its DT_NEEDED
+    # libs all exist in v3.25 except libGL/libpulse, which are
+    # stubbed (see extract_mame): real Mesa drags in gallium +
+    # LLVM (~230MB) and PulseAudio drags in GStreamer, while
+    # headless MAME (SDL dummy video, software renderer, SDL
+    # ALSA audio) never calls either.
+    "sdl2", "sdl2_ttf", "libx11", "libxi", "libdrm",
+    "fontconfig", "libjpeg-turbo", "libflac", "sqlite-libs",
+    "portaudio", "portmidi", "alsa-lib",
 ]
+
+# MAME for the FM TOWNS guest (v0.11.0). Alpine v3.25 main/
+# community have no mame package; edge/testing has 0.285-r2
+# (apk 120MB, usr/bin/mame alone 408MB stripped, gzip ~120MB).
+# Only the binary is taken (no mame-data/lang/hash: YadoOS
+# drives it headless via Lua). Pinned by URL + SHA-256; edge
+# is rolling, so a future rebuild must bump both together.
+MAME_APK_URL = ("https://dl-cdn.alpinelinux.org/alpine/edge/testing/"
+                "x86_64/mame-0.285-r2.apk")
+MAME_APK_SHA256 = ("edbea7d13460a95c50248319a3792f0ffd356f29b3742ada20ac19512f5c4e36")
+MAME_VERSION = "0.285"
 
 # Kernel: generic real-hardware build (not linux-virt). Modules are
 # shipped decompressed; build.py resolves the dependency closure of the
@@ -387,7 +409,7 @@ def build_rust_binary() -> Path:
 
 
 def write_cpio_gz(rootfs: Path, dest: Path) -> None:
-    """Write a newc-format cpio archive, gzip-compressed. No external cpio."""
+    """Write a newc-format cpio archive, zstd-compressed. No external cpio."""
     entries: list[tuple[Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(rootfs):
         dirnames.sort()
@@ -438,9 +460,21 @@ def write_cpio_gz(rootfs: Path, dest: Path) -> None:
     out.write(b"\0" * ((4 - (110 + len(name_bytes)) % 4) % 4))
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with open(dest, "wb") as fh:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=fh, compresslevel=9, mtime=0) as gz:
-            gz.write(out.getvalue())
+    # zstd (kernel CONFIG_RD_ZSTD=y), not gzip: with MAME
+    # bundled the gzip initramfs is ~305MiB, which exceeds the
+    # 256MiB per-entry limit older YadoOS update code enforces,
+    # so v0.10.0 could never apply the v0.11.0 update. zstd -19
+    # brings it under that limit. The file name stays
+    # initramfs.cpio.gz; the kernel detects compression by magic.
+    zstd = shutil.which("zstd")
+    if not zstd:
+        raise SystemExit("zstd not found (needed for initramfs compression)")
+    proc = subprocess.run(
+        [zstd, "-T0", "-19", "-q", "-c"],
+        input=out.getvalue(), capture_output=True)
+    if proc.returncode != 0:
+        raise SystemExit(f"zstd initramfs compression failed: {proc.stderr[:200]}")
+    dest.write_bytes(proc.stdout)
 
 
 def sha256(path: Path) -> str:
@@ -1099,6 +1133,109 @@ def prune_firmware(fw_root: Path) -> None:
     print(f"  firmware: kept {total:,} bytes, pruned {removed:,} bytes")
 
 
+def extract_mame() -> None:
+    """FM TOWNS guest engine (v0.11.0): MAME binary only.
+
+    Fetches the pinned edge/testing apk (SHA-256 checked) and
+    extracts usr/bin/mame into the rootfs. mame-data (hash/
+    language/artwork, ~120MB installed) is deliberately not
+    bundled: YadoOS runs MAME headless with -skip_gameinfo and
+    a Lua bridge, and ROMs/media are user-supplied.
+    """
+    apk = fetch(MAME_APK_URL, CACHE / "mame-0.285-r2.apk")
+    digest = sha256(apk)
+    if digest != MAME_APK_SHA256:
+        raise SystemExit(
+            f"mame apk sha256 mismatch: {digest} != {MAME_APK_SHA256} "
+            "(edge rolled; bump MAME_APK_URL/SHA256 together)")
+    with tarfile.open(apk) as tar:
+        member = tar.getmember("usr/bin/mame")
+        data = tar.extractfile(member)
+        assert data is not None
+        dest = ROOTFS / "usr/bin/mame"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(data, out)
+        os.chmod(dest, 0o755)
+    build_mame_stubs()
+    print(f"  mame {MAME_VERSION} (fmtowns): {dest.stat().st_size:,} bytes")
+
+
+# Symbols MAME imports from libGL/libpulse (nm -D on 0.285).
+# Headless operation never calls them; the stubs exist only so
+# the musl loader can resolve DT_NEEDED without Mesa/LLVM or
+# PulseAudio/GStreamer in the RAM-resident initramfs.
+MAME_GL_SYMBOLS = (
+    "glBegin glBindTexture glBlendFunc glClear glClearColor "
+    "glClearDepth glColor4f glDeleteTextures glDepthFunc "
+    "glDisable glDisableClientState glDrawArrays glEnable "
+    "glEnableClientState glEnd glFinish glGenTextures glGetError "
+    "glGetIntegerv glGetString glGetTexLevelParameteriv glHint "
+    "glLineWidth glLoadIdentity glMatrixMode glOrtho glPixelStorei "
+    "glPointSize glPopAttrib glPushAttrib glShadeModel "
+    "glTexCoordPointer glTexImage2D glTexParameteri glTexSubImage2D "
+    "glVertex2f glVertexPointer glViewport"
+).split()
+MAME_PULSE_SYMBOLS = (
+    "pa_channel_position_to_pretty_string pa_context_connect "
+    "pa_context_get_server_info pa_context_get_sink_info_by_index "
+    "pa_context_get_sink_info_list pa_context_get_sink_input_info "
+    "pa_context_get_source_info_by_index "
+    "pa_context_get_source_info_list pa_context_get_state "
+    "pa_context_new pa_context_set_state_callback "
+    "pa_context_set_subscribe_callback pa_context_subscribe "
+    "pa_context_unref pa_stream_begin_write "
+    "pa_stream_connect_playback pa_stream_disconnect "
+    "pa_stream_get_index pa_stream_get_state pa_stream_new "
+    "pa_stream_set_state_callback pa_stream_set_write_callback "
+    "pa_stream_unref pa_stream_write pa_strerror "
+    "pa_sw_volume_to_dB pa_threaded_mainloop_free "
+    "pa_threaded_mainloop_get_api pa_threaded_mainloop_lock "
+    "pa_threaded_mainloop_new pa_threaded_mainloop_signal "
+    "pa_threaded_mainloop_start pa_threaded_mainloop_unlock "
+    "pa_threaded_mainloop_wait"
+).split()
+
+
+def build_mame_stubs() -> None:
+    """Compile libGL.so.1 / libpulse.so.0 stubs for MAME.
+
+    clang is already required (ring/musl build). The stubs are
+    freestanding (-nostdlib): every symbol returns 0/NULL,
+    glGetString returns an empty string. If a future MAME
+    imports more symbols, the loader error names them and the
+    lists above grow.
+    """
+    clang = shutil.which("clang") or "clang"
+    work = BUILD / "mame-stubs"
+    work.mkdir(parents=True, exist_ok=True)
+    for soname, symbols, version in (
+            ("libGL.so.1", MAME_GL_SYMBOLS, None),
+            ("libpulse.so.0", MAME_PULSE_SYMBOLS, "PULSE_0")):
+        src = work / (soname + ".c")
+        lines = ["static const char empty[] = \"\";"]
+        for sym in symbols:
+            if sym == "glGetString":
+                lines.append(
+                    "const char *glGetString(unsigned n)"
+                    "{ (void)n; return empty; }")
+            else:
+                lines.append(f"long {sym}(void) {{ return 0; }}")
+        src.write_text("\n".join(lines) + "\n")
+        argv = [clang, "--target=x86_64-linux-musl", "-shared",
+                "-fPIC", "-nostdlib", "-O2",
+                f"-Wl,-soname,{soname}"]
+        if version:
+            vs = work / (soname + ".ver")
+            vs.write_text(version + " { global: " +
+                          "; ".join(symbols) + "; };\n")
+            argv.append(f"-Wl,--version-script={vs}")
+        out = ROOTFS / "usr/lib" / soname
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(argv + [str(src), "-o", str(out)], check=True)
+        os.chmod(out, 0o755)
+
+
 def prune_rootfs() -> None:
     """Drop everything QEMU/Alpine dragged in that YadoOS never uses:
     docs, man pages, locales, other-architecture firmware, GTK/SPICE
@@ -1152,13 +1289,15 @@ def prune_rootfs() -> None:
     # GStreamer-plugin trees via package dependencies, but the
     # display module itself only needs libc/pixman. The initramfs is RAM-resident, so drop
     # the graphics stack that a headless VNC appliance never loads.
+    # v0.11.0: MAME DT_NEEDEDs libGL/libX11/libfontconfig/
+    # libfreetype (via SDL2_ttf) even though it runs headless
+    # (SDL dummy video + software renderer, no GL context), so
+    # those stay; the DRI/LLVM stack behind them still goes.
     drop_lib_prefixes = (
         "libLLVM", "libgallium", "libSPIRV", "libepoxy", "libgbm",
-        "libEGL", "libGL.", "libGLES", "libwayland", "libX11",
-        "libXext", "libXfixes", "libxcb", "libXau", "libXdmcp",
-        "libharfbuzz", "libfontconfig", "libgraphite", "libpango",
-        "libatk", "libcairo", "libgdk", "libgtk", "libgstgl",
-        "libvulkan", "libfreetype",
+        "libEGL", "libGLES", "libwayland", "libXfixes",
+        "libpango", "libatk", "libcairo", "libgdk", "libgtk",
+        "libgstgl", "libvulkan", "libmesa", "libVkLayer",
     )
     usr_lib = ROOTFS / "usr/lib"
     if usr_lib.exists():
@@ -1204,6 +1343,7 @@ def main() -> None:
         extract_apk(download_package(pkg), ROOTFS)
     for pkg in firmware_pkgs:
         extract_apk(download_package(pkg), ROOTFS)
+    extract_mame()
     decompress_firmware()
     # Init calls these exact paths; fail loudly if Alpine moves them.
     for tool in ("usr/bin/qemu-system-x86_64", "usr/bin/qemu-img",
@@ -1225,6 +1365,17 @@ def main() -> None:
         if not (ROOTFS / tool).exists():
             raise SystemExit(f"required tool missing after extract: {tool}")
     prune_rootfs()
+    # MAME DT_NEEDED libs must survive pruning (v0.11.0).
+    for lib in ("usr/bin/mame", "usr/lib/libSDL2-2.0.so.0",
+                "usr/lib/libSDL2_ttf-2.0.so.0", "usr/lib/libGL.so.1",
+                "usr/lib/libX11.so.6", "usr/lib/libXi.so.6",
+                "usr/lib/libdrm.so.2", "usr/lib/libfontconfig.so.1",
+                "usr/lib/libjpeg.so.8", "usr/lib/libFLAC.so.14",
+                "usr/lib/libsqlite3.so.0", "usr/lib/libportaudio.so.2",
+                "usr/lib/libportmidi.so.2", "usr/lib/libpulse.so.0",
+                "usr/lib/libasound.so.2"):
+        if not (ROOTFS / lib).exists():
+            raise SystemExit(f"MAME runtime missing after prune: {lib}")
     # Firmware the guest presets reference must survive pruning
     # (v0.9.0: edk2-riscv was pruned in v0.8.0, leaving riscv64
     # with OpenSBI only and no bootable payload).

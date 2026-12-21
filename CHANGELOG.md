@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.11.0 (2026-12-21)
+
+- **FM TOWNS対応**: QEMUに機種が無いためMAME 0.285
+  （Alpine edge/testing、バイナリのみ同梱、SHA-256固定）の
+  fmtownsドライバで実行。ゲストアーキ28種目 `fmtowns`＋
+  プリセット「FM TOWNS」（両GUI）。RAM 1〜6MiB、CD-ROM
+  （.iso/.cue/.chd）、フロッピー2台（.d88等・2HD 1232K）、
+  SCSI HDD最大5台（FMT-121、raw .hd）、FM/PCM音源は
+  ホスト音声へ。画面・キー・マウスはLuaブリッジ＋自前RFB
+  サーバで既存VNCコンソール（Web/本体/外部VNCアカウント
+  プロキシ）に載せる。起動/停止/リセット/一時停止/
+  スクリーンショット/キー・テキスト送信対応。
+- **ROM持ち込み**: システムROMは著作権物のため未同梱。
+  ROMセットzipを「イメージ」へアップロード（不足ROMは
+  名前を挙げて拒否）し、VM設定「FM TOWNS ROM」で選択。
+  未設定起動は案内付きエラー。設定保存/復元/エクスポート
+  対象、バックアップにはROM zipも含める。内部
+  スナップショット・稼働中メディア交換は理由付き拒否。
+- **サイズ影響**: MAME約409MB（圧縮約120MB）同梱でISOが
+  大幅増。libGL/libpulseはヘッドレス未使用のためスタブ化し
+  Mesa/LLVMは除外。Alpine v3.25にmameパッケージ無し
+  （edge/testingのみ）のためURL+SHA-256固定で取得。
+- **検証**: ROMなし起動エラー、互換ROM FreeTOWNSで画面
+  表示（800x440）まで実証（入れ子YadoOS内でも作成→ROM
+  アップロード→起動→画面取得→停止まで確認）。実ROM・
+  実TOWNS OSは未検証。単体112件、multiarch 28/28、
+  ISO 24/24、統合236/236、A/B（v0.10.0→）6/6。
+  initramfsはgzip→zstd化し239MiB（旧版の更新上限256MiB
+  以内。ISO約267MB）。ホストRAM 4GiB以上推奨。
+  README対応表7行修正（hppa C3700等）も取り込み。
+
 ## v0.10.0 (2026-12-20)
 
 - **ゲスト多アーキ27種化**: i386 / riscv32 / mipsel / mips64el /

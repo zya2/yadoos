@@ -1944,6 +1944,13 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
     if has("parallel") && !get("parallel").trim().is_empty() {
         def.parallel = get("parallel").trim().to_string();
     }
+    if has("towns_rom") {
+        def.towns_rom = get("towns_rom").trim().to_string();
+    }
+    if get("wizard_preset").trim() == "fmtowns" || def.guest_os == "fmtowns" {
+        def.arch = "fmtowns".into();
+        def.guest_os = "fmtowns".into();
+    }
 
     // Legacy mirrors, then let normalize() reconcile everything.
     if let Some(d0) = def.disks.first() {
@@ -1969,6 +1976,12 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
         let nics = def.nics.clone();
         let cdroms = def.cdroms.clone();
         let serials = def.serials.clone();
+        let floppies = def.floppies.clone();
+        let (sound, audio_backend, audio_device, boot_order, towns_rom) = (
+            def.sound.clone(), def.audio_backend.clone(),
+            def.audio_device.clone(), def.boot_order.clone(),
+            def.towns_rom.clone(),
+        );
         let (kernel, initrd, kernel_append, icount) = (
             def.kernel.clone(),
             def.initrd.clone(),
@@ -1986,6 +1999,17 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
         def.nics = nics;
         def.cdroms = cdroms;
         def.serials = serials;
+        if def.arch == "fmtowns" {
+            if !floppies.is_empty() { def.floppies = floppies; }
+            if sound != "none" { def.sound = sound; }
+            def.audio_backend = audio_backend;
+            def.audio_device = audio_device;
+            if !boot_order.is_empty() { def.boot_order = boot_order; }
+            def.towns_rom = towns_rom;
+            // Wizard defaults (2048MiB/16GiB) are not TOWNS-shaped.
+            if def.ram_mib > 6 { def.ram_mib = 4; }
+            def.cores = 1; def.vcpu = 1;
+        }
         def.kernel = kernel;
         def.initrd = initrd;
         def.kernel_append = kernel_append;
@@ -1997,6 +2021,7 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
                 || (matches!(def.arch.as_str(), "aarch64" | "arm" | "riscv64" | "riscv32" | "loongarch64" | "xtensa" | "or1k") && d.bus == "ide")
                 || (def.arch == "s390x" && matches!(d.bus.as_str(), "ide" | "sata"))
                 || (def.arch == "hppa" && d.bus != "scsi")
+                || (def.arch == "fmtowns" && d.bus != "scsi")
                 || (def.arch == "sh4" && d.bus != "ide")
                 || (matches!(def.arch.as_str(), "microblaze" | "rx" | "tricore" | "avr" | "hexagon") && d.bus != "none")
                 || (d.bus == "none" && !matches!(def.arch.as_str(), "microblaze" | "rx" | "tricore" | "avr" | "hexagon")) {
@@ -2006,7 +2031,7 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
         for n in &mut def.nics {
             let ok = match def.arch.as_str() {
                 "sparc" => n.model == "lance",
-                "rx" | "tricore" | "avr" | "hexagon" => n.model == "none",
+                "rx" | "tricore" | "avr" | "hexagon" | "fmtowns" => n.model == "none",
                 "microblaze" => n.model == "onboard",
                 "m68k" | "s390x" => n.model == "virtio",
                 "sparc64" => matches!(n.model.as_str(), "sunhme" | "e1000" | "rtl8139" | "virtio"),
@@ -2058,7 +2083,12 @@ fn quick_form_vm(
     let mut def = vm::new_default(id, &name);
     vm::apply_guest_preset(&mut def, &preset)?;
     let size = get("quick_size");
-    vm::apply_quick_size(&mut def, if size.is_empty() { "medium" } else { &size })?;
+    if preset == "fmtowns" {
+        // TOWNS shape is fixed by the preset (4MiB/1core).
+        if let Some(d0) = def.disks.first_mut() { d0.size_gib = 1; }
+    } else {
+        vm::apply_quick_size(&mut def, if size.is_empty() { "medium" } else { &size })?;
+    }
     let mut slug = None;
     match kind.as_str() {
         "none" => {}
@@ -2079,7 +2109,11 @@ fn quick_form_vm(
                 d0.copy_source = true; // library original preserved
                 d0.size_gib = (((virtual_bytes + (1 << 30) - 1) >> 30).max(1)) as u32;
             }
-            def.boot_order = "disk,cdrom,network".into();
+            def.boot_order = if preset == "fmtowns" {
+                "cdrom,floppy,disk".into()
+            } else {
+                "disk,cdrom,network".into()
+            };
         }
         "template" => {
             let cfg = vm::config_snapshot();
@@ -2836,9 +2870,9 @@ fn handle_upload(stream: &mut dyn ReadWrite, req: &Request, web: &WebState, mp: 
                     ));
                 }
                 let kind = vm::media_kind(&filename);
-                if !matches!(kind, "iso" | "disk" | "kernel") {
+                if !matches!(kind, "iso" | "disk" | "kernel" | "rom") {
                     return Err(format!(
-                        "対応していない拡張子です: {filename}（.iso/.img/.qcow2/.vmdk/.raw、カーネル直接起動用は拡張子なしELF/.elf/.fs/.gz等）"
+                        "対応していない拡張子です: {filename}（.iso/.cue/.chd/.img/.qcow2/.vmdk/.raw/.hd/.hdi、FM TOWNS ROMは.zip、カーネル直接起動用は拡張子なしELF/.elf/.fs/.gz等。フロッピーは下のフロッピー欄へ）"
                     ));
                 }
                 if vm::media_path(&web.data_dir, &filename).is_some() {
@@ -2859,6 +2893,7 @@ fn handle_upload(stream: &mut dyn ReadWrite, req: &Request, web: &WebState, mp: 
                     "イメージ {filename} をアップロードしました（{}）",
                     match kind {
                         "iso" => "CD/DVDへ装着できます",
+                        "rom" => "FM TOWNS VM設定の「FM TOWNS ROM」で選べます",
                         "kernel" => "VM詳細設定の「カーネル直接起動」で指定できます",
                         _ => "「VMを作成」やVM設定のハードディスク接続で使えます",
                     }
@@ -2871,13 +2906,13 @@ fn handle_upload(stream: &mut dyn ReadWrite, req: &Request, web: &WebState, mp: 
             let result = (|| -> Result<String, String> {
                 if !vm::valid_floppy_filename(&filename) {
                     return Err(format!(
-                        "ファイル名が不正です: {filename}（空白・|・;・, は不可、.img/.ima/.vfd）"
+                        "ファイル名が不正です: {filename}（空白・|・;・, は不可、.img/.ima/.vfd/.d88等）"
                     ));
                 }
                 let size = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
-                if !vm::valid_floppy_size(size) {
+                if !vm::valid_floppy_image(&filename, size) {
                     return Err(format!(
-                        "フロッピーイメージのサイズが標準ジオメトリではありません（{size}バイト。720K/1.2M/1.44M/2.88Mのみ）"
+                        "フロッピーイメージのサイズが標準ジオメトリではありません（{size}バイト。720K/1.2M/1232K/1.44M/2.88M、.d88等は8MiBまで）"
                     ));
                 }
                 let dest = web.data_dir.join("floppy").join(&filename);
@@ -3378,6 +3413,7 @@ fn guest_os_label(guest_os: &str) -> String {
         "tokios" => "TokiOS".into(),
         "rust-os" => "rust-os".into(),
         "dos" => "DOS（レガシー）".into(),
+        "fmtowns" => "FM TOWNS".into(),
         "other" | "" => "その他".into(),
         other => other.to_string(),
     }
@@ -3583,6 +3619,7 @@ fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> Str
                 ("tokios", "TokiOS"),
                 ("rust-os", "rust-os"),
                 ("dos", "DOS（レガシー）"),
+                ("fmtowns", "FM TOWNS"),
             ],
             dis,
         ),
@@ -3592,7 +3629,22 @@ fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> Str
         body.push_str(&frow_note(
             "アーキテクチャ",
             &select_html("arch", &def.arch, &opts, dis),
-            "x86_64/i386以外はTCGエミュレーション（実機の概ね1/5〜1/20速度、保存・検証用）。変更すると保存時にディスクバス/NIC/ビデオ/ファームウェアへアーキ用プリセットを適用します。",
+            "x86_64/i386以外はTCGエミュレーション（実機の概ね1/5〜1/20速度、保存・検証用）。FM TOWNSはMAME fmtownsで実行します。変更すると保存時にディスクバス/NIC/ビデオ/ファームウェアへアーキ用プリセットを適用します。",
+        ));
+    }
+    {
+        let roms: Vec<&vm::MediaFile> = media.iter().filter(|m| m.kind == "rom").collect();
+        let labels: Vec<String> = roms.iter()
+            .map(|m| format!("{}（{}）", m.name, vm::fmt_bytes(m.size_bytes))).collect();
+        let mut opts: Vec<(&str, &str)> = vec![("", "（未設定：起動できません）")];
+        for (m, label) in roms.iter().zip(labels.iter()) { opts.push((&m.name, label)); }
+        if !def.towns_rom.is_empty() && !roms.iter().any(|m| m.name == def.towns_rom) {
+            opts.push((&def.towns_rom, &def.towns_rom));
+        }
+        body.push_str(&frow_note(
+            "FM TOWNS ROM",
+            &select_html("towns_rom", &def.towns_rom, &opts, dis),
+            "FM TOWNS専用。システムROMは著作権物のため同梱していません。「イメージ」からROMセットzip（fmtowns.zip等、fmt_sys.rom/fmt_dos.rom/fmt_fnt.rom/fmt_dic.rom入り）または互換ROMのROMS.zipをアップロードしてここで選んでください。未設定のまま起動すると案内エラーになります。",
         ));
     }
     body.push_str(&frow(
@@ -3648,6 +3700,7 @@ fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> Str
             &[
                 ("pc", "pc (i440FX、標準)"),
                 ("q35", "q35（GPUパススルー向け）"),
+                ("fmtowns", "fmtowns（FM TOWNS / MAME）"),
             ],
             dis,
         ),
@@ -3684,7 +3737,7 @@ fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> Str
     let mut body = String::new();
     body.push_str(&frow(
         "メモリ (MiB)",
-        &num_input("ram_mib", def.ram_mib, 16, Some(262144), dis),
+        &num_input("ram_mib", def.ram_mib, 1, Some(262144), dis),
     ));
     body.push_str(&frow(
         "バルーンドライバ",
@@ -4755,6 +4808,7 @@ fn create_page(req: &Request, csrf: &str) -> String {
         ("freebsd", "●", "FreeBSD", "UEFI / 2 vCPU / 2GiB / virtio"),
         ("legacy", "▦", "レガシーBIOS", "BIOS / 1 vCPU / 512MiB / IDE"),
         ("dos", "⌨", "DOS（レガシー）", "BIOS / 1 vCPU / 64MiB / IDE / NE2000 ISA / SB16"),
+        ("fmtowns", "▣", "FM TOWNS", "MAME fmtowns / 4MiB / CD+フロッピー+SCSI HDD / ROM持ち込み"),
         ("other", "○", "その他", "UEFI / 2 vCPU / 2GiB / virtio"),
     ]
     .iter()
@@ -5230,7 +5284,7 @@ fn vm_page(id: u32, req: &Request, csrf: &str) -> Option<String> {
         status_dot(status.running),
         esc(&qmp_status),
 format!("{}（{}）", esc(&vm::arch_label(&def.arch)),
-            if matches!(def.arch.as_str(), "x86_64" | "i386") { "KVM可" } else { "TCGエミュレーション" }),
+            match def.arch.as_str() { "x86_64" | "i386" => "KVM可", "fmtowns" => "MAME fmtowns", _ => "TCGエミュレーション" }),
         esc(&guest_os_label(&def.guest_os)),
         def.vcpu,
         def.sockets,
@@ -5714,11 +5768,11 @@ fn media_page(req: &Request, csrf: &str) -> String {
             "<tr><td colspan=\"3\" class=\"meta\">フロッピーイメージはありません</td></tr>".into();
     }
     let floppy_card = format!(
-        "<div class=\"card\"><h2>フロッピーイメージ</h2><p class=\"meta\">720K / 1.2M / 1.44M / 2.88M の .img/.ima/.vfd をVMのフロッピードライブ（A:/B:）へ装着できます。</p><form method=\"post\" action=\"/floppy/upload\" enctype=\"multipart/form-data\">{}{}<p><button class=\"primary\" type=\"submit\">アップロード</button></p></form><form method=\"post\" action=\"/floppy/create\" style=\"margin-top:14px\">{}{}{}<p><button type=\"submit\">空のFAT12イメージを作成</button></p></form></div><div class=\"card\" style=\"padding:6px 10px\"><table class=\"datagrid\"><tr><th>ファイル</th><th>サイズ</th><th>アクション</th></tr>{floppy_rows}</table></div>",
+        "<div class=\"card\"><h2>フロッピーイメージ</h2><p class=\"meta\">720K / 1.2M / 1.44M / 2.88M の .img/.ima/.vfd と、FM TOWNS用 .d88/.hdm/.xdf 等（2HD 1232K含む）をVMのフロッピードライブ（A:/B:）へ装着できます。</p><form method=\"post\" action=\"/floppy/upload\" enctype=\"multipart/form-data\">{}{}<p><button class=\"primary\" type=\"submit\">アップロード</button></p></form><form method=\"post\" action=\"/floppy/create\" style=\"margin-top:14px\">{}{}{}<p><button type=\"submit\">空のFAT12イメージを作成</button></p></form></div><div class=\"card\" style=\"padding:6px 10px\"><table class=\"datagrid\"><tr><th>ファイル</th><th>サイズ</th><th>アクション</th></tr>{floppy_rows}</table></div>",
         csrf_input(csrf),
         frow(
             "フロッピーイメージファイル",
-            "<input type=\"file\" name=\"file\" accept=\".img,.ima,.vfd\" required>"
+            "<input type=\"file\" name=\"file\" accept=\".img,.ima,.vfd,.d88,.d77,.hdm,.xdf,.tfd,.fdi,.dsk,.bin\" required>"
         ),
         csrf_input(csrf),
         frow(
@@ -5733,7 +5787,7 @@ fn media_page(req: &Request, csrf: &str) -> String {
     let inner = format!(
         "{}<h1>イメージ</h1>\
 <div class=\"card\"><h2>アップロード</h2>\
-<p class=\"meta\">.iso（CD/DVD用）と .img / .qcow2 / .vmdk / .raw（ハードディスク用）、カーネル直接起動用ファイル（拡張子なしELF / .elf / .fs / .gz等、alpha/mips/m68k等）に対応します。\
+<p class=\"meta\">.iso/.cue/.chd（CD/DVD用、FM TOWNS CD含む）と .img / .qcow2 / .vmdk / .raw / .hd / .hdi（ハードディスク用）、FM TOWNSシステムROMの .zip（fmtowns.zip等。ROMは著作権物のため同梱せず持ち込み）、カーネル直接起動用ファイル（拡張子なしELF / .elf / .fs / .gz等）に対応します。\
 数GB級のイメージもストリーミングで受け取るためメモリは圧迫しません（上限は空き容量から自動計算。ライブモードではRAM容量まで）。\
 アップロードしたディスクイメージは「VMを作成」で起動ディスクにしたり、VM設定のハードディスク／CD/DVDへ接続したり、テンプレート化したりできます。</p>\
 <form method=\"post\" action=\"/media/upload\" enctype=\"multipart/form-data\">{}\
@@ -5745,7 +5799,7 @@ fn media_page(req: &Request, csrf: &str) -> String {
         csrf_input(csrf),
         frow(
             "イメージファイル",
-            "<input type=\"file\" name=\"file\" accept=\".iso,.img,.qcow2,.vmdk,.raw,.elf,.fs,.gz\" required>"
+            "<input type=\"file\" name=\"file\" accept=\".iso,.cue,.chd,.bin,.img,.qcow2,.vmdk,.raw,.hd,.hdi,.zip,.elf,.fs,.gz\" required>"
         ),
     );
     let inner = format!("{inner}{}{floppy_card}", virtio_card(csrf));
@@ -6374,7 +6428,7 @@ fn api_status() -> String {
         .iter()
         .map(|s| {
             format!(
-                "{{\"id\":{},\"name\":{},\"running\":{},\"pid\":{},\"accel\":{},\"vcpu\":{},\"ram_mib\":{},\"disk_gib\":{},\"vnc_port\":{},\"vnc_external\":{},\"vnc_bind\":{},\"vnc_addr\":{},\"autostart\":{},\"arch\":{},\"guest_os\":{},\"cpu_model\":{},\"sockets\":{},\"cores\":{},\"threads\":{},\"disks\":{},\"disk_sources\":{},\"nics\":{},\"balloon\":{},\"autostart_order\":{},\"serials\":{},\"floppies\":{},\"audio_backend\":{},\"usb_passthrough\":{},\"low_latency\":{},\"cpu_pin\":{},\"sched\":{},\"pinned_cores\":{},\"firmware\":{},\"nic_model\":{},\"disk_bus\":{},\"machine\":{},\"nested_virt\":{},\"hv_enlighten\":{},\"nic_mode\":{},\"nic_bridge\":{},\"nic_vlan\":{},\"pci_passthrough\":{},\"serial_ptys\":{},\"transitional\":{},\"watchdog\":{},\"watchdog_restarts\":{},\"watchdog_given_up\":{},\"watchdog_next_retry\":{},\"wol\":{},\"cd_media\":{},\"kernel\":{},\"initrd\":{},\"kernel_append\":{},\"icount\":{},\"parallel\":{},\"sound\":{}}}",
+                "{{\"id\":{},\"name\":{},\"running\":{},\"pid\":{},\"accel\":{},\"vcpu\":{},\"ram_mib\":{},\"disk_gib\":{},\"vnc_port\":{},\"vnc_external\":{},\"vnc_bind\":{},\"vnc_addr\":{},\"autostart\":{},\"arch\":{},\"guest_os\":{},\"cpu_model\":{},\"sockets\":{},\"cores\":{},\"threads\":{},\"disks\":{},\"disk_sources\":{},\"nics\":{},\"balloon\":{},\"autostart_order\":{},\"serials\":{},\"floppies\":{},\"audio_backend\":{},\"usb_passthrough\":{},\"low_latency\":{},\"cpu_pin\":{},\"sched\":{},\"pinned_cores\":{},\"firmware\":{},\"nic_model\":{},\"disk_bus\":{},\"machine\":{},\"nested_virt\":{},\"hv_enlighten\":{},\"nic_mode\":{},\"nic_bridge\":{},\"nic_vlan\":{},\"pci_passthrough\":{},\"serial_ptys\":{},\"transitional\":{},\"watchdog\":{},\"watchdog_restarts\":{},\"watchdog_given_up\":{},\"watchdog_next_retry\":{},\"wol\":{},\"cd_media\":{},\"kernel\":{},\"initrd\":{},\"kernel_append\":{},\"icount\":{},\"parallel\":{},\"sound\":{},\"towns_rom\":{}}}",
                 s.def.id,
                 crate::json::quoted(&s.def.name),
                 s.running,
@@ -6463,6 +6517,7 @@ fn api_status() -> String {
                 crate::json::quoted(&s.def.icount),
                 crate::json::quoted(&s.def.parallel),
                 crate::json::quoted(&s.def.sound),
+                crate::json::quoted(&s.def.towns_rom),
             )
         })
         .collect::<Vec<_>>()

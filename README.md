@@ -353,12 +353,13 @@ YadoOS の答えは単純で、**稼働中の OS を書き換えない**こと�
   自体はインストール先から除外される。
 
 
-## ゲスト多アーキテクチャ（v0.10.0、全27種）
+## ゲスト多アーキテクチャ（v0.11.0、全28種）
 
 VM作成ウィザード／詳細設定（Web・本体GUI）でゲスト
-アーキテクチャを選べる。x86_64以外はすべてQEMU **TCG
-エミュレーション**（実機の概ね1/5〜1/20速度。保存・検証・
-旧OS起動用で、常用サーバー用途ではない）。アーキを選ぶと
+アーキテクチャを選べる。FM TOWNS以外はQEMUで、x86_64以外は
+**TCGエミュレーション**（実機の概ね1/5〜1/20速度。保存・検証・
+旧OS起動用で、常用サーバー用途ではない）。FM TOWNSは
+QEMUに機種が無いため同梱MAME（fmtownsドライバ）で実行する。アーキを選ぶと
 マシンタイプ／CPU／ファームウェア／ディスクバス／NIC／
 ビデオへプリセットが適用され、不適合な設定（x86用CPU
 モデル、UEFI非対応アーキへのUEFI、PCIパススルー等）は
@@ -384,15 +385,16 @@ VM作成ウィザード／詳細設定（Web・本体GUI）でゲスト
 | i386 | pc/q35 | SeaBIOS/edk2 UEFI32 | virtio/IDE/SATA/SCSI | virtio/e1000/rtl8139 | std/virtio/cirrus |
 | riscv32 | virt | OpenSBI | virtio | virtio | virtio-gpu |
 | mipsel/mips64el | malta（LE） | YAMON互換 | IDE | pcnet | std |
-| hppa | B160L | SeaBIOS-hppa | SCSI | rtl8139 | std |
-| sh4 | r2d | 直接起動等 | なし（カーネル直接） | onboard | なし（シリアル） |
+| hppa | C3700 | SeaBIOS PA-RISC | SCSI | rtl8139 | std |
+| sh4 | r2d | 直接起動等 | IDE | rtl8139 | 内蔵SM501 |
 | microblaze | petalogix-ml605 | 直接起動等 | なし（カーネル直接） | onboard | なし（シリアル） |
-| xtensa | sim | 直接起動等 | なし（カーネル直接） | onboard | なし（シリアル） |
-| rx | gdbsim | 直接起動等 | なし | なし | なし（シリアル） |
-| tricore | tricore_testboard | 直接起動等 | なし | なし | なし（シリアル） |
+| xtensa | virt | 直接起動等 | virtio | virtio | virtio-gpu |
+| rx | gdbsim-r5f562n7 | 直接起動等 | なし | なし | なし（シリアル） |
+| tricore | KIT_AURIX_TC277_TRB | 直接起動等 | なし | なし | なし（シリアル） |
 | avr | mega2560 | -bios実行 | なし | なし | なし（シリアル） |
-| hexagon | sim | 直接起動等 | なし | なし | なし（シリアル） |
-| or1k | or1k-sim | 直接起動等 | なし | onboard | なし（シリアル） |
+| hexagon | virt | 直接起動等 | なし | なし | なし（シリアル） |
+| or1k | virt | 直接起動等 | virtio | virtio | virtio-gpu |
+| fmtowns | FM TOWNS（MAME） | システムROM（持ち込み） | SCSI HDD（FMT-121、.hd） | なし | 内蔵（800x440等） |
 
 m68kのQuadra 800（q800）はMac ROM（著作権物）が必要なため
 同梱せず、ROM不要のvirtマシンを採用した。
@@ -472,10 +474,57 @@ CPU Pentium II。フロッピードライブが無ければ空ドライブを
   互換でもない。PC-98ソフトにはDOSBox-X（machine=pc98）等の
   専用エミュレータを使うこと。
 
+### FM TOWNS（v0.11.0、プリセット「FM TOWNS」）
+
+QEMUにFM TOWNS機種が無いため、同梱したMAME 0.285の
+`fmtowns` ドライバで実行する。VM作成でプリセット
+「FM TOWNS」またはアーキテクチャ `fmtowns` を選ぶと、
+RAM 4MiB（1〜6MiB）/ CD-ROM 1台 / フロッピー2台 /
+SCSI HDD（FMT-121、最大5台、raw `.hd`）/ FM・PCM音源
+（ホスト音声出力へ）の構成になる。画面・キーボード・
+マウスは既存コンソール（Web GUI／本体GUI／外部VNC）に
+そのまま出る（MAMEにVNCが無いため、YadoOSが画面を
+RFB化して通常のVNCポートで配信する）。
+
+- **システムROM・TOWNS OSは同梱しない**（著作権物）。
+  持ち込み手順: Web GUI「イメージ」へROMセットzip
+  （`fmtowns.zip`等。中に `fmt_sys.rom` / `fmt_dos.rom` /
+  `fmt_fnt.rom` / `fmt_dic.rom`、任意で `fmt_f20.rom`。
+  `fmtowns/` フォルダ入り・大文字名も可）をアップロードし、
+  VM設定（Web・本体GUI）の「FM TOWNS ROM」で選ぶ。
+  不足ROMがあるzipはアップロード時に名前を挙げて拒否される。
+  ROM未設定のまま起動すると、案内付きエラーで止まる
+  （黒画面にはならない）。無償の互換ROM FreeTOWNS
+  （`ROMS.zip`）も同じ手順で使えるが、実機ROMとは異なり
+  全ソフトの動作は保証されない。
+- CD-ROMは `.iso/.cue/.chd` 等、フロッピーは
+  `.d88/.hdm/.xdf` 等と2HD 1232K raw、HDDは `.hd/.hdi/.chd`
+  をメディアライブラリへアップロードして接続する。
+  VM専用HDDはraw `.hd`（スパース）で作られる。
+- 設定（`towns_rom=`含む）は通常どおり保存・復元・
+  エクスポートされる。バックアップには設定・HDDに加え
+  ROM zip自体も含める（復元だけで起動できるようにするため。
+  アーカイブには著作権物が入るので取り扱いに注意）。
+  内部スナップショットはraw HDDのため使えない（理由付き拒否。
+  バックアップを使う）。稼働中のCD/フロッピー交換も未対応
+  （停止してから設定で交換）。
+- サイズ影響: MAMEバイナリ約409MB（圧縮後約120MB）を
+  同梱するため、ISOはv0.10.0の約206MBから約267MBに増える。
+  initramfsがRAM常駐のため、ホストRAMは4GiB以上を推奨
+  （2GiBでは展開しきれず一部ライブラリが欠ける）。
+  Alpineにmameパッケージが無く（edge/testingのみ）、
+  必要ドライバだけの自前ビルドは検証範囲を超えるため、
+  公式バイナリ同梱を選んだ。libGL/libpulseはヘッドレス
+  実行で呼ばれないためスタブ化し、Mesa/LLVM一式は入れていない。
+- 実ROM・実TOWNS OS/ソフトでの動作は未検証（入手できないため）。
+  互換ROM FreeTOWNSでの画面表示まで実証済み
+  （docs/fmtowns-freetowns.png）。
+
 ## 構成
 
 - 借り物: Linux カーネル（Alpine `linux-lts`、ドライバと KVM）、
-  QEMU 11.1（`qemu-system-x86_64` / `qemu-img`）、systemd-boot の EFI バイナリのみ。
+  QEMU 11.1（`qemu-system-*` / `qemu-img`）、MAME 0.285
+  （FM TOWNS用、Alpine edge/testingバイナリ）、systemd-boot の EFI バイナリのみ。
 - 自作: Rust 単一バイナリが PID 1（マウント、モジュール modalias autoload、DHCP）と
   VM マネージャ（QMP ソケット直接制御）、本体 GUI、Web GUI。
 - systemd・libvirt・シェル・DB なし。VM 定義は宣言的テキスト、状態は QMP から取得。
@@ -490,7 +539,8 @@ CPU Pentium II。フロッピードライブが無ければ空ドライブを
 /data/vms/<VM ID>/disk.qcow2（2台目以降 disk2.qcow2 …）
 /data/vms/<VM ID>/nvram.fd      UEFI VM のみ
 /data/templates/<slug>.qcow2
-/data/iso/<file>.iso
+/data/iso/<file>.iso（.cue/.chd等も）
+/data/roms/<file>.zip        FM TOWNS ROM zip（持ち込み）
 /data/floppy/<file>.img      フロッピーイメージ
 /data/backups/               VM/設定バックアップ（.yadobak.tar）
 /data/config-history/        設定履歴（最大50件）
@@ -501,7 +551,7 @@ CPU Pentium II。フロッピードライブが無ければ空ドライブを
 
 ## 試し方（Windows QEMU スターター）
 
-1. `yadoos-v0.10.0-qemu-windows.zip` を展開する。
+1. `yadoos-v0.11.0-qemu-windows.zip` を展開する。
 2. QEMU が無ければ `winget install -e --id SoftwareFreedomConservancy.QEMU`。
 3. `run-qemu-windows.bat` をダブルクリック（空きポート自動選択、
    エラー時はウィンドウが残る）。
@@ -514,7 +564,7 @@ CPU Pentium II。フロッピードライブが無ければ空ドライブを
 
 QEMU の中では入れ子仮想化が効かないため、ゲストは TCG エミュレーションで
 遅い。テスト用ゲスト RAM は 256–512 MiB 程度が無難。実機では KVM になる。
-全データは `yadoos-v0.10.0.img` の中に入るので、コピーすればバックアップ、
+全データは `yadoos-v0.11.0.img` の中に入るので、コピーすればバックアップ、
 差し替えればリセット。
 
 ## 実機への導入
@@ -523,10 +573,10 @@ QEMU の中では入れ子仮想化が効かないため、ゲストは TCG エ�
 
 | 配布物 | 用途 |
 |---|---|
-| `yadoos-v0.10.0.iso` | 実機導入用。UEFI/BIOS両対応ライブ/インストーラー |
-| `yadoos-v0.10.0.img` | 永続ディスクイメージ（QEMU / USBへDD書き込みしてそのまま使う） |
-| `yadoos-v0.10.0-qemu-windows.zip` | WindowsでQEMU試用するスターター |
-| `yadoos-v0.10.0-update.zip` | 導入済みYadoOSのA/B更新パッケージ |
+| `yadoos-v0.11.0.iso` | 実機導入用。UEFI/BIOS両対応ライブ/インストーラー |
+| `yadoos-v0.11.0.img` | 永続ディスクイメージ（QEMU / USBへDD書き込みしてそのまま使う） |
+| `yadoos-v0.11.0-qemu-windows.zip` | WindowsでQEMU試用するスターター |
+| `yadoos-v0.11.0-update.zip` | 導入済みYadoOSのA/B更新パッケージ |
 
 ISOはCD/DVDに焼くか、Rufus（**DDモード推奨**。ISOモードでも
 isolinux/BOOTX64.EFIから起動できる構成だが、ハイブリッド構造を

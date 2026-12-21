@@ -257,13 +257,52 @@ def snapshot_check():
     return ok
 
 
+def run_fmtowns():
+    """FM TOWNS is MAME, not QEMU: no-ROM must error clearly;
+    with a ROM dir (YADOOS_TOWNS_ROMPATH) a frame must appear."""
+    mame = ROOTFS / "usr" / "bin" / "mame"
+    if not mame.exists():
+        print("[FAIL] fmtowns      mame binary missing in rootfs")
+        return False
+    base = [str(LOADER), "--library-path", f"{ROOTFS}/usr/lib:{ROOTFS}/lib",
+            str(mame), "fmtowns", "-cfg_directory", str(WORK / "towns-cfg"),
+            "-skip_gameinfo", "-video", "none", "-noswitchres",
+            "-sound", "none", "-ramsize", "4M"]
+    env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+    empty = WORK / "towns-empty-roms"; empty.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(base + ["-rompath", str(empty)], capture_output=True,
+                       text=True, timeout=60, env=env)
+    ok = r.returncode != 0 and "fmt_sys.rom NOT FOUND" in (r.stdout + r.stderr)
+    print(f"[{'OK ' if ok else 'FAIL'}] fmtowns      no-ROM error (exit {r.returncode})")
+    rompath = os.environ.get("YADOOS_TOWNS_ROMPATH", "")
+    if ok and rompath:
+        lua = WORK / "towns-frame.lua"
+        frame = WORK / "towns-frame.raw"
+        lua.write_text(
+            'local n=0 emu.register_frame_done(function() n=n+1 '
+            'if n>=120 then for _,s in pairs(manager.machine.screens) do '
+            'local px,w,h=s:pixels() local f=io.open("' + str(frame) + '","wb") '
+            'f:write(w.."x"..h.." ") f:write(px) f:close() break end '
+            'manager.machine:exit() end end, "t")\n')
+        r = subprocess.run(base + ["-rompath", rompath,
+                                   "-autoboot_script", str(lua)],
+                           capture_output=True, text=True, timeout=120, env=env)
+        ok = r.returncode == 0 and frame.exists() and frame.stat().st_size > 100000
+        head = frame.read_bytes()[:16] if frame.exists() else b""
+        print(f"[{'OK ' if ok else 'FAIL'}] fmtowns      ROM frame {head!r}")
+    return ok
+
+
 def main():
     if not (ROOTFS / "usr" / "bin" / "qemu-system-sparc64").exists():
         sys.exit("build/rootfs missing qemu-system-*; run build.py first")
     WORK.mkdir(parents=True, exist_ok=True)
-    only = sys.argv[1:] or list(ARCHES)
-    results = {a: run_arch(a, ARCHES[a]) for a in only}
-    results["snapshot"] = snapshot_check()
+    only = sys.argv[1:] or list(ARCHES) + ["fmtowns"]
+    results = {a: run_arch(a, ARCHES[a]) for a in only if a != "fmtowns"}
+    if "fmtowns" in only:
+        results["fmtowns"] = run_fmtowns()
+    if not sys.argv[1:]:
+        results["snapshot"] = snapshot_check()
     passed = sum(results.values())
     print(f"multiarch: {passed}/{len(results)} passed")
     sys.exit(0 if passed == len(results) else 1)
