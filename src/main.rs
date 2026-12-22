@@ -28,9 +28,16 @@ mod gunzip;
 mod hostdev;
 mod installer;
 mod ops;
+mod migrate;
+mod ops2;
+mod pool;
 mod jpfont;
+mod minish;
 mod json;
+mod retro;
 mod rfb;
+mod secboot;
+mod spice;
 mod settings;
 mod state;
 mod sys;
@@ -50,6 +57,19 @@ fn env_or(key: &str, default: &str) -> String {
 }
 
 fn main() {
+    // /bin/sh is a symlink to this binary (see minish.rs):
+    // Xvfb popen()s xkbcomp through /bin/sh, and YadoOS ships
+    // no real shell. Invoked as `sh`, run the minimal stand-in.
+    let mut argv = std::env::args();
+    if let Some(argv0) = argv.next() {
+        let name = std::path::Path::new(&argv0)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name == "sh" {
+            minish::run(&argv.collect::<Vec<_>>());
+        }
+    }
     let pid = std::process::id();
     let is_init = pid == 1;
     println!();
@@ -100,6 +120,20 @@ fn main() {
             "tun",
             "vhost_net",
             "8021q",
+            // VM firewall (v0.12.0): bridge-family nftables +
+            // conntrack in bridged traffic.
+            "nf_tables",
+            "nf_conntrack",
+            "nft_ct",
+            "nft_meta_bridge",
+            "nf_conntrack_bridge",
+            "nft_reject_bridge",
+            // Storage pools (v0.13.0): btrfs single/raid1.
+            "btrfs",
+            "raid6_pq",
+            "xor",
+            "libblake2b",
+            "zstd",
         ] {
             sys::load_module_named(name);
         }
@@ -121,6 +155,21 @@ fn main() {
 
     vm::init(data_dir.clone());
     let loaded = settings::load(&data_dir);
+    // Resource history graphs (v0.12.0): sampler reads the live
+    // settings each interval, so toggling in the GUI applies
+    // without a restart.
+    ops2::spawn_history_loop(|| settings::get().history);
+    // Storage pools (v0.13.0): mount every configured pool.
+    // Failure must never block boot/management: the pool page
+    // shows the reason and VM start refuses with guidance.
+    for pool in &loaded.pools {
+        match pool::ensure_mounted(&data_dir, pool) {
+            Ok(msg) => state::log_line(format!("[pool] {}: {msg}", pool.id)),
+            Err(e) => state::log_line(format!("[pool] {} マウント失敗: {e}", pool.id)),
+        }
+    }
+    // Periodic replication to peer hosts (v0.13.0).
+    std::thread::spawn(migrate::replica_loop);
 
     if is_init {
         sys::set_hostname(&loaded.hostname);

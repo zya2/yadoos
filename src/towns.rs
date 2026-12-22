@@ -252,6 +252,21 @@ fn changed_bands(old: Option<&Frame>, new: &Frame) -> Vec<(usize, usize)> {
 /// the external-VNC proxy relay to it unchanged. Runs until
 /// `stop` is set (VM stopped) or the listener fails.
 pub fn spawn_rfb_server(id: u32, port: u16, password: String, stop: Arc<AtomicBool>) {
+    spawn_rfb_server_arch(id, "fmtowns", port, password, stop)
+}
+
+/// RFB server for a MAME-bridge VM of any arch (v0.12.0:
+/// fmtowns / x68000 / msx). Key mapping follows the arch
+/// (retro::keysym_field for retro machines, the TOWNS table
+/// for fmtowns); the frame/input bridge files are shared.
+pub fn spawn_rfb_server_arch(
+    id: u32,
+    arch: &str,
+    port: u16,
+    password: String,
+    stop: Arc<AtomicBool>,
+) {
+    let arch = arch.to_string();
     std::thread::spawn(move || {
         let listener = match TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => l,
@@ -268,8 +283,9 @@ pub fn spawn_rfb_server(id: u32, port: u16, password: String, stop: Arc<AtomicBo
                 Ok((stream, _)) => {
                     let password = password.clone();
                     let stop = stop.clone();
+                    let arch = arch.clone();
                     std::thread::spawn(move || {
-                        let _ = handle_client(id, stream, &password, &stop);
+                        let _ = handle_client(id, &arch, stream, &password, &stop);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -289,6 +305,7 @@ fn read_exact(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), String> {
 
 fn handle_client(
     id: u32,
+    arch: &str,
     mut stream: TcpStream,
     password: &str,
     stop: &Arc<AtomicBool>,
@@ -342,7 +359,11 @@ fn handle_client(
         .as_ref()
         .map(|f| (f.w, f.h))
         .unwrap_or((640, 480));
-    let name = format!("YadoOS FM TOWNS VM {id}");
+    let name = match arch {
+        "x68000" => format!("YadoOS X68000 VM {id}"),
+        "msx" => format!("YadoOS MSX2 VM {id}"),
+        _ => format!("YadoOS FM TOWNS VM {id}"),
+    };
     let mut init = Vec::new();
     init.extend_from_slice(&(w as u16).to_be_bytes());
     init.extend_from_slice(&(h as u16).to_be_bytes());
@@ -452,7 +473,12 @@ fn handle_client(
                 read_exact(&mut stream, &mut rest)?;
                 let down = rest[0] != 0;
                 let keysym = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
-                if let Some(field) = keysym_field(keysym) {
+                let field = if arch == "fmtowns" {
+                    keysym_field(keysym)
+                } else {
+                    crate::retro::keysym_field(arch, keysym)
+                };
+                if let Some(field) = field {
                     send_input(id, &format!("key {field} {}", u8::from(down)));
                 } else if down {
                     if let Some(c) = keysym_text(keysym) {
@@ -592,7 +618,7 @@ pub fn extract_rom_zip(zip_path:&Path, rompath:&Path)->Result<(),String>{
 
 /// Current screen as 24bpp BMP (screenshot endpoint).
 pub fn frame_bmp(id:u32)->Result<Vec<u8>,String>{
-    let f=read_frame(&bridge_dir(id)).ok_or("FM TOWNSの画面がまだありません（起動直後か停止中です）")?;
+    let f=read_frame(&bridge_dir(id)).ok_or("画面がまだありません（起動直後か停止中です）")?;
     let row=(f.w*3+3)&!3;
     let img=row*f.h;
     let mut bmp=Vec::with_capacity(54+img);

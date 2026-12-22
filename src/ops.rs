@@ -950,6 +950,38 @@ pub fn metrics_text() -> String {
         "Stored backup bytes",
         backups.iter().map(|b| b.bytes).sum::<u64>().to_string(),
     );
+    // Storage pools (v0.13.0).
+    out.push_str("# HELP yadoos_pool_total_bytes Pool total bytes\n# TYPE yadoos_pool_total_bytes gauge\n");
+    out.push_str("# HELP yadoos_pool_free_bytes Pool free bytes\n# TYPE yadoos_pool_free_bytes gauge\n");
+    out.push_str("# HELP yadoos_pool_mounted Pool mounted (1/0)\n# TYPE yadoos_pool_mounted gauge\n");
+    {
+        let data = vm::data_dir();
+        let settings = crate::settings::get();
+        let mut pools = vec![crate::pool::pool_status(&data, None)];
+        for pool in &settings.pools {
+            pools.push(crate::pool::pool_status(&data, Some(pool)));
+        }
+        for st in pools {
+            let labels = format!(
+                "id=\"{}\",name=\"{}\",kind=\"{}\"",
+                label_escape(&st.id),
+                label_escape(&st.name),
+                label_escape(&st.kind)
+            );
+            out.push_str(&format!(
+                "yadoos_pool_total_bytes{{{labels}}} {}\n",
+                st.total_bytes
+            ));
+            out.push_str(&format!(
+                "yadoos_pool_free_bytes{{{labels}}} {}\n",
+                st.free_bytes
+            ));
+            out.push_str(&format!(
+                "yadoos_pool_mounted{{{labels}}} {}\n",
+                if st.mounted { 1 } else { 0 }
+            ));
+        }
+    }
     out.push_str("# HELP yadoos_vm_running VM running (1/0)\n# TYPE yadoos_vm_running gauge\n");
     out.push_str("# HELP yadoos_vm_vcpu VM vCPUs\n# TYPE yadoos_vm_vcpu gauge\n");
     out.push_str("# HELP yadoos_vm_ram_bytes VM RAM\n# TYPE yadoos_vm_ram_bytes gauge\n");
@@ -1099,6 +1131,60 @@ fn pid_is_vm_qemu(pid: u32, id: u32) -> bool {
     text.contains("qemu-system") && text.contains(&format!("yadoos-vm{id}.qmp"))
 }
 
+/// Fire-and-forget notification (webhook/SMTP may block).
+pub fn notify_async(kind: &str, level: &str, title: String, message: String) {
+    let cfg = settings::get().notify;
+    if !cfg.enabled {
+        return;
+    }
+    let kind = kind.to_string();
+    let level = level.to_string();
+    std::thread::spawn(move || {
+        let event = crate::ops2::NotifyEvent::new(&kind, &level, &title, &message);
+        for r in crate::ops2::notify_gated(&cfg, &event) {
+            state::log_line(format!(
+                "[notify] {} {}: {}",
+                r.channel,
+                if r.ok { "送信" } else { "失敗" },
+                r.detail
+            ));
+        }
+    });
+}
+
+/// After a successful backup: external copy when configured.
+pub fn after_backup_hook() {
+    let cfg = settings::get().ext_backup;
+    if !cfg.enabled || !cfg.after_backup {
+        return;
+    }
+    std::thread::spawn(move || match crate::ops2::run_ext_backup(&cfg, None) {
+        Ok(report) => {
+            let msg = report.summary();
+            state::log_line(format!("[ext-backup] {msg}"));
+            if report.errors.is_empty() {
+                notify_async("backup_ok", "info", "外部バックアップ完了".into(), msg);
+            } else {
+                notify_async(
+                    "backup_fail",
+                    "warn",
+                    "外部バックアップでエラー".into(),
+                    format!("{msg} / {}", report.errors.join(" / ")),
+                );
+            }
+        }
+        Err(e) => {
+            state::log_line(format!("[ext-backup] 外部バックアップ失敗: {e}"));
+            notify_async(
+                "backup_fail",
+                "warn",
+                "外部バックアップ失敗".into(),
+                e,
+            );
+        }
+    });
+}
+
 fn watchdog_monitor() {
     let mut last_health: HashMap<u32, i64> = HashMap::new();
     loop {
@@ -1108,6 +1194,16 @@ fn watchdog_monitor() {
         for (id, status, clean) in vm::take_exited() {
             let Some(def) = vm::get_vm(id) else { continue };
             if !def.watchdog {
+                // Even without auto-restart, an abnormal exit is
+                // worth a notification.
+                if !clean && !vm::watchdog_state(id).intentional_stop {
+                    notify_async(
+                        "vm_crash",
+                        "warn",
+                        format!("VM {id} {} が異常終了しました", def.name),
+                        format!("終了状態: {status}（ウォッチドッグ無効のため再起動しません）"),
+                    );
+                }
                 continue;
             }
             let wd = vm::watchdog_state(id);
@@ -1145,6 +1241,15 @@ fn watchdog_monitor() {
                     "[watchdog] VM {id} クラッシュ（{status}）。最大再試行{}回に達したため諦めました（手動起動でリセット）",
                     def.watchdog_max_retries
                 ));
+                notify_async(
+                    "vm_crash",
+                    "crit",
+                    format!("VM {id} {} がクラッシュし、再起動を諦めました", def.name),
+                    format!(
+                        "終了状態: {status}。最大再試行{}回に達しました。手動起動でリセットされます",
+                        def.watchdog_max_retries
+                    ),
+                );
                 continue;
             }
             let retry = wd.retries + 1;
@@ -1162,6 +1267,15 @@ fn watchdog_monitor() {
                 "[watchdog] VM {id} クラッシュ（{status}）。{backoff}秒後に再起動します（{retry}/{}回目）",
                 def.watchdog_max_retries
             ));
+            notify_async(
+                "vm_crash",
+                "warn",
+                format!("VM {id} {} がクラッシュしました", def.name),
+                format!(
+                    "終了状態: {status}。{backoff}秒後に再起動します（{retry}/{}回目）",
+                    def.watchdog_max_retries
+                ),
+            );
         }
         // 2. Due retries + retry-window reset + health checks.
         for st in vm::statuses() {
@@ -1258,6 +1372,12 @@ fn watchdog_monitor() {
                     }
                     Err(e) => {
                         state::log_line(format!("[watchdog] VM {id} 再起動失敗: {e}"));
+                        notify_async(
+                            "vm_crash",
+                            "warn",
+                            format!("VM {id} の再起動に失敗しました"),
+                            e.clone(),
+                        );
                         // Treat start failure like a crash for
                         // backoff purposes.
                         let def = vm::get_vm(id);
@@ -1305,6 +1425,16 @@ fn alert_and_schedule_loop() {
         for alert in &current {
             if !last_alerts.contains(alert) {
                 state::log_line(format!("[alert] {alert}"));
+                // Title carries the text: cooldown keys on
+                // kind+title, so distinct alerts stay distinct.
+                let level = if alert.starts_with("[crit") {
+                    "crit"
+                } else if alert.starts_with("[warn") {
+                    "warn"
+                } else {
+                    "info"
+                };
+                notify_async("alert", level, alert.clone(), alert.clone());
             }
         }
         last_alerts = current;
@@ -1321,8 +1451,24 @@ fn alert_and_schedule_loop() {
                 let _ = std::fs::write(&last_day_path, format!("{day}\n"));
                 state::log_line("[backup] スケジュールバックアップを開始します（全VM）");
                 std::thread::spawn(|| match crate::backup::backup_all("schedule") {
-                    Ok(msg) => state::log_line(format!("[backup] {msg}")),
-                    Err(e) => state::log_line(format!("[backup] スケジュール失敗: {e}")),
+                    Ok(msg) => {
+                        state::log_line(format!("[backup] {msg}"));
+                        notify_async(
+                            "backup_ok",
+                            "info",
+                            "スケジュールバックアップ完了".into(),
+                            msg,
+                        );
+                    }
+                    Err(e) => {
+                        state::log_line(format!("[backup] スケジュール失敗: {e}"));
+                        notify_async(
+                            "backup_fail",
+                            "warn",
+                            "スケジュールバックアップ失敗".into(),
+                            e,
+                        );
+                    }
                 });
             }
         }

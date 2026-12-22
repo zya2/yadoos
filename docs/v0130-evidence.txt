@@ -1,0 +1,136 @@
+peer check: ピア「ホストB」接続OK: YadoOS v0.13.0、空き3.6 GiB、VM0台
+pool create: プール「テストミラー」を作成しました。プール pool1（mirror、メンバー vdb, vdc）を作成し /data/pools/pool1 にマウントしました members=['vdb', 'vdc']
+pool add: ディスク vdd をプール pool1 に追加し、raid1へのbalance変換をバックグラウンドで開始しました（完了までは冗長化されません）
+pool vm screen: v0130-pool-spice-vm.png 720x400 colors=4
+spice auth ok: magic=b'REDQ' ver=2.2 link_err=0 auth_code=0
+spice auth wrong: magic=b'REDQ' ver=2.2 link_err=0 auth_code=7
+migrate start: VM 101「pool-spice-guest」のライブマイグレーションをピア「ホストB」へ開始しました
+migrate job: 移行ジョブ  VM 101 → hostb : done（100%）  VM 101 をピア「ホストB」へライブマイグレーションしました（相手で稼働中を確認、元VMは移行済みとして停止）  
+migrated screen: v0130-migrated-vm.png 720x400 colors=4
+replica screen: v0130-replica-vm.png 720x400 colors=4
+--- host A serial tail ---
+:E6:EF:38:8D:46:F2:AF:06:33:5A:66
+[web] PIN shown on console GUI (not logged)
+[init] YadoOS v0.13.0 ready: web GUI https port 8443 (http 8080 redirects), slot a, accel TCG
+[gui] framebuffer /dev/fb0: 1280x800 32bpp stride 5120              ui-scale 1.00 logical 1280x800
+[web] web GUI on http://127.0.0.1:8080/ (管理用NICのみ)
+[web] web GUI on https://127.0.0.1:8443/ (管理用NICのみ)
+[web] web GUI on http://10.0.2.15:8080/ (管理用NICのみ)
+[web] web GUI on https://10.0.2.15:8443/ (管理用NICのみ)
+[gui] input device /dev/input/event3 (keyboard/relative)
+[gui] input device /dev/input/event2 (keyboard/relative)
+[gui] input device /dev/input/event0 (keyboard/relative)
+[gui] input device /dev/input/event1 (absolute pointer)
+[audit] login ok user=(PIN bootstrap) role=admin from 10.0.2.2
+[net] 管理面ファイアウォール（nftables）適用: 4 ルール（管理ポートは管理用NIC以外から遮断）
+[net] VMファイアウォール（nftables）適用失敗: 拒否ルール0件（既定は全許可）
+[vmfw] 適用失敗: VMファイアウォールの適用に失敗しました（nftables）。VM自体は従来通り通信できます
+[net] VMファイアウォール（nftables）適用失敗: 拒否ルール0件（既定は全許可）
+[vmfw] 適用失敗: VMファイアウォールの適用に失敗しました（nftables）。VM自体は従来通り通信できます
+[vmfw] VMファイアウォールを適用しました（拒否ルール0件）
+[audit] user=(PIN) role=admin POST /tokens/create
+[api] token created: peer (rw)
+[audit] user=(PIN) role=admin POST /peers/add
+[audit] user=(PIN) role=admin POST /peers/check
+[migrate] ピア hostb の証明書を初回登録しました sha256=A0:EA:1D:E5:BC:CA:E0:58:E6:E2:B3:35:95:31:05:99:A9:47:6C:FD:69:35:85:0D:8F:16:05:6F:AF:1A:B4:1E（相手GUIの表示と一致するか確認してください）
+[audit] user=(PIN) role=admin POST /pools/create
+[audit] user=(PIN) role=admin POST /pools/add
+[audit] user=(PIN) role=admin POST /vm/create
+[vm] VM 101 pool-spice-guest created
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 101 pool-spice-guest starting (accel=tcg, 1 vCPU, 256 MiB)
+[gui] frame avg 69.3ms max 5480.2ms 109 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 19.2ms max 120.2ms 159 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 66.1ms max 5417.0ms 109 frames/15s (1280x800 scale 1.00) rss 20MiB
+[web] SPICE console connected: VM 101
+[web] SPICE console connected: VM 101
+[audit] user=(PIN) role=admin POST /migrate/start
+[migrate] VM 101 -> peer hostb (10.0.2.2:14401) migration started (disks mirrored via NBD 15401)
+[gui] frame avg 29.1ms max 223.8ms 143 frames/15s (1280x800 scale 1.00) rss 20MiB
+[vm] VM 101 QEMU exited (exit code 0): reds.cpp:2107:reds_handle_ticket: Invalid password
+qemu-system-x86_64: warning: Spice: ../server/reds.cpp:3390:spice_server_remove_interface: VD_INTERFACE_REMOVING unsupported
+qemu-system-x86_64: warning: Spice: ../server/reds.cpp:3390:spice_server_remove_interface: VD_INTERFACE_REMOVING unsupported
+[migrate] VM 101 をピア「ホストB」へライブマイグレーションしました（相手で稼働中を確認、元VMは移行済みとして停止）
+[gui] frame avg 14.1ms max 124.1ms 150 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 56.1ms max 5250.0ms 119 frames/15s (1280x800 scale 1.00) rss 20MiB
+[audit] user=(PIN) role=admin POST /vm/create
+[vm] VM 102 replica-guest created
+[audit] user=(PIN) role=admin POST /replica/add
+[audit] user=(PIN) role=admin POST /replica/now
+[replica] VM 102 -> peer hostb backup started
+[backup] VM 102 (replica-guest) -> vm102-1797913527-00006beff3.yadobak.tar (202752 B, stopped, source=replica)
+[replica] VM 102 -> peer hostb transferring vm102-1797913527-00006beff3.yadobak.tar (202752 B)
+[replica] VM 102「replica-guest」をピア「ホストB」へレプリケーションしました（202752 B、相手では停止状態の複製として保持）: VM 102 の複製を復元しました（停止状態）: バックアップ vm102-1797913527-00006beff3.yadobak.tar をVM 102「replica-guest」に復元しました
+[replica] VM 102「replica-guest」をピア「ホストB」へレプリケーションしました（202752 B、相手では停止状態の複製として保持）: VM 102 の複製を復元しました（停止状態）: バックアップ vm102-1797913527-00006beff3.yadobak.tar をVM 102「replica-guest」に復元しました
+[gui] frame avg 15.3ms max 102.5ms 175 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 86.6ms max 7898.8ms 107 frames/16s (1280x800 scale 1.00) rss 20MiB
+[audit] user=(PIN) role=admin POST /host/power
+[web] host shutdown requested; stopping VMs first
+[gui] frame avg 15.0ms max 112.8ms 169 frames/15s (1280x800 scale 1.00) rss 20MiB
+[  189.219177] reboot: Power down
+
+--- host B serial tail ---
+MU/KVM via QMP, desktop GUI
+==================================================
+[init] module database: 247 drivers available
+[init] module kvm_intel: errno 95 (Not supported (os error 95))
+[init] module kvm_amd: errno 95 (Not supported (os error 95))
+[init] core modules loaded (51/53)
+[init] driver virtio_net loaded for virtio:d00000001v00001AF4
+[init] data: /dev/vda2 (YADODATA) mounted on /data (persistent)
+[init] persistence: data=disk
+[init] module kvm_intel: errno 95 (Not supported (os error 95))
+[init] module kvm_amd: errno 95 (Not supported (os error 95))
+[init] acceleration: TCG (無効（TCG）: CPUにVT-x/AMD-Vが見えません（BIOSで仮想化支援を有効化）)
+[wol] magic packet listener on UDP 7
+[wol] magic packet listener on UDP 9
+[net] loopback lo is up (127.0.0.1)
+[net] interface eth0
+[net] MAC 52:54:00:12:34:56
+[net] DHCP lease 10.0.2.15 mask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3 (86400 s)
+[net] eth0 is up: 10.0.2.15
+[tls] web GUI certificate sha256=A0:EA:1D:E5:BC:CA:E0:58:E6:E2:B3:35:95:31:05:99:A9:47:6C:FD:69:35:85:0D:8F:16:05:6F:AF:1A:B4:1E
+[web] PIN shown on console GUI (not logged)
+[init] YadoOS v0.13.0 ready: web GUI https port 8443 (http 8080 redirects), slot a, accel TCG
+[web] web GUI on https://127.0.0.1:8443/ (管理用NICのみ)
+[web] web GUI on https://10.0.2.15:8443/ (管理用NICのみ)
+[web] web GUI on http://127.0.0.1:8080/ (管理用NICのみ)
+[web] web GUI on http://10.0.2.15:8080/ (管理用NICのみ)
+[gui] framebuffer /dev/fb0: 1280x800 32bpp stride 5120              ui-scale 1.00 logical 1280x800
+[gui] input device /dev/input/event2 (keyboard/relative)
+[gui] input device /dev/input/event0 (keyboard/relative)
+[gui] input device /dev/input/event3 (keyboard/relative)
+[gui] input device /dev/input/event1 (absolute pointer)
+[net] 管理面ファイアウォール（nftables）適用: 4 ルール（管理ポートは管理用NIC以外から遮断）
+[net] VMファイアウォール（nftables）適用失敗: 拒否ルール0件（既定は全許可）
+[vmfw] 適用失敗: VMファイアウォールの適用に失敗しました（nftables）。VM自体は従来通り通信できます
+[vmfw] VMファイアウォールを適用しました（拒否ルール0件）
+[audit] login ok user=(PIN bootstrap) role=admin from 10.0.2.2
+[audit] user=(PIN) role=admin POST /tokens/create
+[api] token created: peer (rw)
+[audit] user=(PIN) role=admin POST /peers/add
+[gui] frame avg 33.7ms max 1799.7ms 131 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 16.5ms max 176.0ms 162 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 26.8ms max 1867.6ms 143 frames/15s (1280x800 scale 1.00) rss 19MiB
+[migrate] VM 101 incoming待ち受け tcp:14401
+[vm] VM 101 pool-spice-guest starting (accel=tcg, 1 vCPU, 256 MiB)
+[migrate] VM 101 incoming準備完了 port=14401 nbd=15401: VM 101 pool-spice-guest を起動しました（accel=TCG, pid=864、コンソールはWeb GUI/本体内蔵（VNCはlocalhost:5901のみ））
+[gui] frame avg 22.5ms max 279.2ms 152 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 23.0ms max 862.7ms 156 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 15.1ms max 93.7ms 170 frames/15s (1280x800 scale 1.00) rss 21MiB
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 101 QEMU exited (exit code 0): virtio-backend' (uses node 'hd0' as 'root' child).
+qemu-system-x86_64: warning: Spice: ../server/reds.cpp:3390:spice_server_remove_interface: VD_INTERFACE_REMOVING unsupported
+qemu-system-x86_64: warning: Spice: ../server/reds.cpp:3390:spice_server_remove_interface: VD_INTERFACE_REMOVING unsupported
+[backup] restored vm102-1797913527-00006beff3.yadobak.tar -> VM 102 (replica-guest)
+[replica] VM 102 複製を受信・復元しました: バックアップ vm102-1797913527-00006beff3.yadobak.tar をVM 102「replica-guest」に復元しました
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 102 replica-guest starting (accel=tcg, 1 vCPU, 256 MiB)
+[gui] frame avg 30.1ms max 2172.0ms 149 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 17.2ms max 98.7ms 155 frames/15s (1280x800 scale 1.00) rss 20MiB
+[gui] frame avg 27.4ms max 1811.3ms 162 frames/16s (1280x800 scale 1.00) rss 20MiB
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 102 QEMU exited (exit status: 0)
+[audit] user=(PIN) role=admin POST /host/power
+[web] host shutdown requested; stopping VMs first
+[  190.106142] reboot: Power down

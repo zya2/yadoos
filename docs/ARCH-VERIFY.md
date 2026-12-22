@@ -335,3 +335,37 @@ QEMUにFM TOWNS機種が無いため、同梱MAME 0.285のfmtowns
 注意: Alpine GroovyMAMEは `-video soft`＋SDL dummyで
 switchres probingにハングするため `-video none -noswitchres`
 必須。RAMオプションは1M/2M/3M/4M/5M/6Mのみ。
+
+## レトロ機 PC-98 / X68000 / MSX（v0.12.0、29〜31種目）
+
+| 機種 | エンジン | ROM | 検証結果 |
+|---|---|---|---|
+| PC-98 | DOSBox-X 2026.12.01（musl/SDL2ソースビルド同梱）＋Xvfb＋x11vnc | 内蔵BIOSでROMなし起動可。FONT.ROM/SOUND.ROM等は任意持ち込み | 入れ子QEMU内YadoOSで起動し、RFB経由スクリーンショット取得（docs/v0120-pc98-dosbox.png、1280x800）。専用HDDはraw .img＋IMGMOUNT -sizeジオメトリ指定 |
+| X68000 | MAME `x68kxvi`（XVI優先）/`x68000` | 持ち込み必須（cgrom.dat＋iplromxv.dat等）。CG-ROMは著作権物のため未同梱 | ROMなし起動を不足案内付きで拒否（docs/v0120-x68000-norom.txt）。multiarchでもROMなしexit 2確認。実ROM・実ソフト未検証 |
+| MSX | MAME `nms8250`＋C-BIOS 0.29同梱（BSD系ライセンス同梱） | ROMなしでカートリッジ起動可。MSX-BASIC/FDDは実機BIOS持ち込み | C-BIOS画面544x466取得（docs/v0120-msx-cbios.png）。実BIOS・実ソフト未検証 |
+
+multiarchは既存26 QEMUアーキ＋FM TOWNS＋レトロ3種＋
+qcow2スナップショットで31/31合格。
+
+PC-98表示経路の注意（実証で判明・修正済み）:
+- Xvfbはキーマップ生成にxkbcompをpopen()するため
+  `/bin/sh`が必須。YadoOSはシェルを持たないので、
+  `/bin/sh`→`/init`シンボリックリンク＋initのargv0分岐で
+  最小`sh -c`（単一コマンドexecのみ、シェル構文拒否）を
+  提供する（src/minish.rs）。`/var/lib/xkb`も必要。
+- SDL2 X11ドライバはlibXcursor/libXssをdlopenするため
+  両パッケージを同梱し、SDL_VIDEODRIVER=x11を明示。
+- x11vnc `-rfbauth`ファイルは固定鍵のビット反転が必須
+  （`x11vnc -storepasswd`と一致する単体テスト付き）。
+
+## ストレージプール／移行／SPICE（v0.13.0）
+
+ゲスト種は31種のまま（新規アーキなし）。x86_64/i386ゲストに
+QXLビデオ＋SPICEコンソールが追加され、ホスト側にbtrfs
+ストレージプール（単体／ミラーraid1）とピアホストへの
+ライブマイグレーション（QMP migrate blk=true、ディスク
+転送込み）／レプリケーションが入った。検証は
+scripts/test-v0130-evidence.py（YadoOS 2台入れ子QEMU）で、
+ミラープール作成・プール配置VM起動・SPICE WebSocket
+REDQ認証・ライブ移行後のゲスト画面・複製起動を確認する。
+実機・実SPICEクライアント・ゲストvdagent実動作は未検証。

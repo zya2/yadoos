@@ -525,7 +525,11 @@ fn live_backup_disk(id: u32, index: usize, dest: &Path) -> Result<(), String> {
 /// Back up one VM. Serialized globally (one backup at a time).
 pub fn backup_vm(id: u32, source: &str) -> Result<String, String> {
     let _guard = vm::claim_key("backup")?;
-    backup_vm_inner(id, source)
+    let result = backup_vm_inner(id, source);
+    if result.is_ok() {
+        ops::after_backup_hook();
+    }
+    result
 }
 
 fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
@@ -579,7 +583,7 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
         for (i, disk) in def.disks.iter().enumerate() {
             let arcname = format!("disk{i}.qcow2");
             let dest = staging.join(&arcname);
-            if running && !disk.readonly && !vm::is_fmtowns(&def.arch) {
+            if running && !disk.readonly && !vm::is_fmtowns(&def.arch) && !vm::is_retro(&def.arch) {
                 live_backup_disk(id, i, &dest)?;
             } else {
                 let src = vm::disk_file_path(&data_dir, &def, i);
@@ -612,13 +616,28 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
         // FM TOWNS ROM zip is the user's own copyrighted file;
         // include it so a restore is bootable, and treat the
         // archive as containing copyrighted material.
-        let rom_src = if vm::is_fmtowns(&def.arch) && !def.towns_rom.is_empty() {
+        let rom_src = if (vm::is_fmtowns(&def.arch) || vm::is_retro(&def.arch))
+            && !def.towns_rom.is_empty()
+        {
             vm::media_path(&data_dir, &def.towns_rom)
         } else { None };
         let has_rom = rom_src.is_some();
+        // swtpm state = TPM identity (BitLocker etc.). Flat tar
+        // name; restored only for same-ID restore, never clones.
+        let tpm_dir = crate::secboot::tpm_state_dir(&vm::vm_dir(&data_dir, id));
+        let tpm_src = ["tpm2-00.permall", "tpm-00.permall"]
+            .iter()
+            .map(|n| (n.to_string(), tpm_dir.join(n)))
+            .find(|(_, p)| p.exists());
         // vm.conf fragment from the SAME def snapshot the disks
         // were captured from (not a re-read that could differ).
         let mut fragment_cfg = vm::config_snapshot();
+        // Never carry host secrets into a VM backup: replication
+        // ships this archive to a peer host. Keep only pool
+        // definitions (no secrets) for placement context.
+        let pools = fragment_cfg.host.pools.clone();
+        fragment_cfg.host = crate::settings::Settings::default();
+        fragment_cfg.host.pools = pools;
         fragment_cfg.vms = vec![def.clone()];
         fragment_cfg.templates.clear();
         let vm_conf = vm::render_config(&fragment_cfg);
@@ -641,6 +660,7 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
         manifest.push_str(&format!("disks={}\n", def.disks.len()));
         manifest.push_str(&format!("nvram={}\n", if has_nvram { 1 } else { 0 }));
         manifest.push_str(&format!("towns_rom={}\n", if has_rom { 1 } else { 0 }));
+        manifest.push_str(&format!("tpm={}\n", if tpm_src.is_some() { 1 } else { 0 }));
         let mut file_lines = String::new();
         for (arcname, path, role) in &staged {
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -656,6 +676,11 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
             let size = std::fs::metadata(rom).map(|m| m.len()).unwrap_or(0);
             let sha = ops::sha256_file(rom)?;
             file_lines.push_str(&format!("file=towns-rom.zip|{size}|{sha}|rom\n"));
+        }
+        if let Some((tpm_name, tpm_path)) = &tpm_src {
+            let size = std::fs::metadata(tpm_path).map(|m| m.len()).unwrap_or(0);
+            let sha = ops::sha256_file(tpm_path)?;
+            file_lines.push_str(&format!("file={tpm_name}|{size}|{sha}|tpm\n"));
         }
         let vm_conf_sha = ops::sha256_hex(vm_conf.as_bytes());
         file_lines.push_str(&format!(
@@ -696,6 +721,9 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
             if let Some(rom) = &rom_src {
                 tar_write_file(&mut w, "towns-rom.zip", rom)?;
             }
+            if let Some((tpm_name, tpm_path)) = &tpm_src {
+                tar_write_file(&mut w, tpm_name, tpm_path)?;
+            }
             w.write_all(&[0u8; 1024])
                 .map_err(|e| format!("アーカイブ書き込み失敗: {e}"))?;
             w.flush().map_err(|e| format!("アーカイブ書き込み失敗: {e}"))?;
@@ -734,7 +762,11 @@ fn backup_vm_inner(id: u32, source: &str) -> Result<String, String> {
 /// Config-only backup archive.
 pub fn backup_config(source: &str) -> Result<String, String> {
     let _guard = vm::claim_key("backup")?;
-    backup_config_inner(source)
+    let result = backup_config_inner(source);
+    if result.is_ok() {
+        ops::after_backup_hook();
+    }
+    result
 }
 
 fn backup_config_inner(source: &str) -> Result<String, String> {
@@ -792,6 +824,7 @@ pub fn backup_all(source: &str) -> Result<String, String> {
         Err(e) => failed.push(format!("設定: {e}")),
     }
     if failed.is_empty() {
+        ops::after_backup_hook();
         Ok(format!(
             "全VMバックアップ完了（{}）",
             if done.is_empty() {
@@ -880,6 +913,8 @@ fn verify_and_stage(name: &str) -> Result<VerifiedArchive, String> {
                 || entry.name == "yadoos.conf"
                 || entry.name == "nvram.fd"
                 || entry.name == "towns-rom.zip"
+                || entry.name == "tpm2-00.permall"
+                || entry.name == "tpm-00.permall"
                 || (entry.name.starts_with("disk") && entry.name.ends_with(".qcow2"));
             if !known || entry.name.contains('/') {
                 return Err(format!("アーカイブ内の不明なエントリ: {}", entry.name));
@@ -951,6 +986,7 @@ fn cross_check_manifest(
     archive_name: &str,
     staged_disks: usize,
     staged_nvram: bool,
+    staged_tpm: bool,
     file_lines: &[String],
 ) -> Result<(), String> {
     let manifest_id: u32 = manifest
@@ -989,6 +1025,12 @@ fn cross_check_manifest(
     if manifest_nvram != staged_nvram {
         return Err(
             "NVRAMの有無がmanifestと一致しません。復元を中止しました".into(),
+        );
+    }
+    let manifest_tpm = manifest.get("tpm").map(|v| v == "1").unwrap_or(false);
+    if manifest_tpm != staged_tpm {
+        return Err(
+            "TPM状態の有無がmanifestと一致しません。復元を中止しました".into(),
         );
     }
     for i in 0..def.disks.len() {
@@ -1056,6 +1098,10 @@ fn restore_verified(
         .take_while(|i| verified.staging.join(format!("disk{i}.qcow2")).exists())
         .count();
     let staged_nvram = verified.staging.join("nvram.fd").exists();
+    let staged_tpm_name = ["tpm2-00.permall", "tpm-00.permall"]
+        .iter()
+        .find(|n| verified.staging.join(n).exists())
+        .map(|n| n.to_string());
     let file_lines: Vec<String> = std::fs::read_to_string(verified.staging.join("manifest.txt"))
         .unwrap_or_default()
         .lines()
@@ -1068,6 +1114,7 @@ fn restore_verified(
         name,
         staged_disks,
         staged_nvram,
+        staged_tpm_name.is_some(),
         &file_lines,
     )?;
     // Validate every staged disk (rejects backing-file images and
@@ -1141,6 +1188,7 @@ fn restore_verified(
             "VM {target} が稼働中のため復元できません（停止してください）"
         ));
     }
+    let old_pool = vm::get_vm(target).map(|v| v.pool).unwrap_or_default();
     let dir = vm::vm_dir(&data_dir, target);
     std::fs::create_dir_all(&dir).map_err(|e| format!("VMフォルダ作成失敗: {e}"))?;
     // Stage installed copies beside the targets first.
@@ -1149,7 +1197,7 @@ fn restore_verified(
         for i in 0..def.disks.len() {
             let staged = verified.staging.join(format!("disk{i}.qcow2"));
             let tmp = dir.join(format!(".restore-disk{i}.tmp"));
-            if vm::is_fmtowns(&def.arch) {
+            if vm::raw_own_disk(&def.arch) {
                 vm::qemu_img(&[
                     "convert".into(), "-O".into(), "raw".into(),
                     staged.to_string_lossy().into_owned(),
@@ -1163,11 +1211,19 @@ fn restore_verified(
             }
             tmps.push(tmp);
         }
-        if staged_nvram {
+        if staged_nvram && !clone_restore {
             let tmp = dir.join(".restore-nvram.tmp");
             std::fs::copy(verified.staging.join("nvram.fd"), &tmp)
                 .map_err(|e| format!("NVRAM配置失敗: {e}"))?;
             tmps.push(tmp);
+        }
+        if let Some(tpm_name) = &staged_tpm_name {
+            if !clone_restore {
+                let tmp = dir.join(".restore-tpm.tmp");
+                std::fs::copy(verified.staging.join(tpm_name), &tmp)
+                    .map_err(|e| format!("TPM状態配置失敗: {e}"))?;
+                tmps.push(tmp);
+            }
         }
         Ok(())
     })();
@@ -1222,16 +1278,55 @@ fn restore_verified(
             }
           }
         }
-        if staged_nvram {
-            let dest = dir.join("nvram.fd");
-            let tmp = dir.join(".restore-nvram.tmp");
-            swap_result = swap(&dest, &tmp, "nvram", &mut swapped);
+        if clone_restore {
+            // Clone = new machine identity: never inherit NVRAM
+            // (Secure Boot keys/boot entries) or TPM state.
+            for dest in [dir.join("nvram.fd"), dir.join("nvram.code")] {
+                if dest.exists() {
+                    let old = dir.join(format!(
+                        ".restore-old-{}",
+                        dest.file_name().unwrap().to_string_lossy()
+                    ));
+                    let _ = std::fs::remove_file(&old);
+                    if std::fs::rename(&dest, &old).is_ok() {
+                        swapped.push((dest, Some(old)));
+                    }
+                }
+            }
+            let tpm_dest = crate::secboot::tpm_state_dir(&dir);
+            if tpm_dest.exists() {
+                let old = dir.join(".restore-old-tpm");
+                let _ = std::fs::remove_dir_all(&old);
+                if std::fs::rename(&tpm_dest, &old).is_ok() {
+                    swapped.push((tpm_dest, Some(old)));
+                }
+            }
+        } else {
+            if staged_nvram {
+                let dest = dir.join("nvram.fd");
+                let tmp = dir.join(".restore-nvram.tmp");
+                swap_result = swap(&dest, &tmp, "nvram", &mut swapped);
+                if swap_result.is_ok() {
+                    let code = if def.secure_boot {
+                        crate::secboot::find_secure_code(&def.arch)
+                    } else {
+                        vm::ovmf_code()
+                    };
+                    if let Some(code) = code {
+                        let _ = std::fs::write(
+                            dir.join("nvram.code"),
+                            code.to_string_lossy().as_bytes(),
+                        );
+                    }
+                }
+            }
             if swap_result.is_ok() {
-                if let Some(code) = vm::ovmf_code() {
-                    let _ = std::fs::write(
-                        dir.join("nvram.code"),
-                        code.to_string_lossy().as_bytes(),
-                    );
+                if let Some(tpm_name) = &staged_tpm_name {
+                    let tpm_dest_dir = crate::secboot::tpm_state_dir(&dir);
+                    let _ = std::fs::create_dir_all(&tpm_dest_dir);
+                    let dest = tpm_dest_dir.join(tpm_name);
+                    let tmp = dir.join(".restore-tpm.tmp");
+                    swap_result = swap(&dest, &tmp, "tpm", &mut swapped);
                 }
             }
         }
@@ -1253,6 +1348,7 @@ fn restore_verified(
         // Roll back: remove new files, restore old ones.
         for (dest, old) in swapped.iter().rev() {
             let _ = std::fs::remove_file(dest);
+            let _ = std::fs::remove_dir_all(dest);
             if let Some(old) = old {
                 let _ = std::fs::rename(old, dest);
             }
@@ -1264,6 +1360,19 @@ fn restore_verified(
         return Err(format!(
             "復元に失敗したため元のVMをそのまま残しました: {e}"
         ));
+    }
+    // Storage pool (v0.13.0): restored disks land in the VM
+    // folder first; drop the previous pool copies, then move
+    // the restored disks into the def's pool (symlinks back).
+    if !old_pool.is_empty() && old_pool != "default" {
+        crate::pool::remove_vm_pool_files(&data_dir, target, &old_pool);
+    }
+    if def.pool != "default" {
+        if let Err(e) = vm::apply_pool_placement(&data_dir, &def) {
+            return Err(format!(
+                "復元は完了しましたがプール配置に失敗しました: {e}（VM起動時に再試行します）"
+            ));
+        }
     }
     // FM TOWNS ROM zip back into the media library.
     let rom_staged = verified.staging.join("towns-rom.zip");
@@ -1279,6 +1388,7 @@ fn restore_verified(
     for (_, old) in &swapped {
         if let Some(old) = old {
             let _ = std::fs::remove_file(old);
+            let _ = std::fs::remove_dir_all(old);
         }
     }
     crate::sys::sync_disks();
@@ -1362,6 +1472,7 @@ mod tests {
             "vm101-123-0000.yadobak.tar",
             1,
             false,
+            false,
             &files
         )
         .is_ok());
@@ -1371,6 +1482,7 @@ mod tests {
             &def,
             "vm102-123-0000.yadobak.tar",
             1,
+            false,
             false,
             &files
         )
@@ -1384,6 +1496,7 @@ mod tests {
             "vm101-123-0000.yadobak.tar",
             1,
             false,
+            false,
             &files
         )
         .is_err());
@@ -1394,6 +1507,7 @@ mod tests {
             "vm101-123-0000.yadobak.tar",
             2,
             false,
+            false,
             &files
         )
         .is_err());
@@ -1403,6 +1517,7 @@ mod tests {
             "vm101-123-0000.yadobak.tar",
             1,
             true,
+            false,
             &files
         )
         .is_err());

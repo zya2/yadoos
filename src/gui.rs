@@ -3,7 +3,11 @@
 //! light window bodies, restrained blue accent) in the spirit of
 //! hypervisor host clients - no third-party trademarks or assets.
 //! Apps: host summary, VM list, VM settings editor, guest console,
-//! snapshots, storage, network, log, installer, about. Windows
+//! snapshots, storage (incl. btrfs storage pools), network, log,
+//! installer, backup/operations (incl. peers / live migration /
+//! replication), about. The console stays VNC: this GUI draws
+//! straight to the framebuffer and has no SPICE client renderer,
+//! so SPICE is for the Web GUI / external clients. Windows
 //! drag/resize/minimize/maximize, taskbar + start menu, desktop
 //! icons (double-click), Alt+Tab focus cycling. Window geometry
 //! persists on the data partition (gui-windows.conf).
@@ -262,12 +266,7 @@ impl Fb {
     /// (clock tick, load/mem numbers) touch a few rows instead
     /// of rewriting the whole framebuffer -- decisive on efifb
     /// without write-combining. Returns changed pixel count.
-    fn present_diff(
-        &mut self,
-        canvas: &Canvas,
-        prev: &mut Vec<u32>,
-        rect: Option<Rect>,
-    ) -> usize {
+    fn present_diff(&mut self, canvas: &Canvas, prev: &mut Vec<u32>, rect: Option<Rect>) -> usize {
         let (rx, ry, rw, rh) = rect.unwrap_or((0, 0, canvas.w as i32, canvas.h as i32));
         let x0 = rx.clamp(0, canvas.w as i32) as usize;
         let y0 = ry.clamp(0, canvas.h as i32) as usize;
@@ -306,7 +305,12 @@ impl Fb {
             }
             let first = row.iter().zip(prow).position(|(a, b)| a != b).unwrap();
             let last = row.len()
-                - row.iter().zip(prow).rev().position(|(a, b)| a != b).unwrap();
+                - row
+                    .iter()
+                    .zip(prow)
+                    .rev()
+                    .position(|(a, b)| a != b)
+                    .unwrap();
             changed += last - first;
             match &mut run {
                 Some(r) if r.1 == yy => {
@@ -1126,12 +1130,12 @@ impl App {
             App::Settings => (250, 54, 820, 650),
             App::Console => (300, 90, 820, 600),
             App::Snapshots => (330, 120, 760, 500),
-            App::Storage => (300, 100, 780, 540),
+            App::Storage => (260, 60, 820, 640),
             App::Network => (320, 110, 760, 520),
             App::Log => (280, 100, 840, 560),
             App::Installer => (290, 80, 800, 600),
             App::Backup => (240, 50, 840, 640),
-            App::About => (380, 130, 640, 500),
+            App::About => (340, 80, 680, 600),
         }
     }
 }
@@ -1314,6 +1318,90 @@ enum Action {
     AccountRegenVnc,
     AskDeleteAccount,
     AskResetAccounts,
+    // v0.12.0 operations (setup / external backup / notify / history).
+    DiagBundleSave,
+    NotifyTestSend,
+    ExtBackupRun,
+    ExtBackupRunConfigured,
+    ExtBackupSelect(String),
+    SetupAckTcg,
+    OpenInstallerMigrate,
+    Ops2Refresh,
+    HistoryRange(usize),
+    // v0.13.0 storage pools / peers / migration / replication.
+    StorageTab(usize),
+    PoolSelect(String),
+    PoolRefresh,
+    PoolRemount,
+    PoolMode(usize),
+    PoolToggleDisk(String),
+    PoolKindCycle,
+    AskPoolCreate,
+    AskPoolAdd,
+    FormFocus(FormField),
+    ListScroll(u8, i32),
+    PeerSelect(String),
+    PeerSubTab(usize),
+    PeerCycle(i32),
+    PeerCheck,
+    AskDeletePeer,
+    PeerRegister,
+    PeerVmCycle(i32),
+    AskStartMigration,
+    MigrationCancel,
+    ReplicaNow,
+    ReplicaIntervalCycle,
+    ReplicaAdd,
+    ReplicaSelect(u32, String),
+    ReplicaDelete,
+    AskClearMigrated,
+}
+
+/// Text fields outside the VM editor (pool / peer forms). Values
+/// live in Ui; typing mutates them directly, validation happens
+/// on submit. The peer token field is always masked on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FormField {
+    PoolId,
+    PoolName,
+    PoolConfirm,
+    PeerId,
+    PeerName,
+    PeerAddress,
+    PeerToken,
+}
+
+impl FormField {
+    fn app(&self) -> App {
+        match self {
+            FormField::PoolId | FormField::PoolName | FormField::PoolConfirm => App::Storage,
+            _ => App::Backup,
+        }
+    }
+    fn max_chars(&self) -> usize {
+        match self {
+            FormField::PoolId => 24,
+            FormField::PoolName | FormField::PeerName => 48,
+            FormField::PoolConfirm => 40,
+            FormField::PeerId => 32,
+            FormField::PeerAddress => 120,
+            FormField::PeerToken => 80,
+        }
+    }
+    fn masked(&self) -> bool {
+        matches!(self, FormField::PeerToken)
+    }
+    fn next(&self) -> FormField {
+        match self {
+            FormField::PoolId => FormField::PoolName,
+            FormField::PoolName => FormField::PoolConfirm,
+            FormField::PoolConfirm => FormField::PoolId,
+            FormField::PeerId => FormField::PeerName,
+            FormField::PeerName => FormField::PeerAddress,
+            FormField::PeerAddress => FormField::PeerToken,
+            FormField::PeerToken => FormField::PeerId,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -1331,6 +1419,14 @@ enum Confirm {
     RevokeToken(String),
     DeleteAccount(String),
     ResetAccounts,
+    // v0.13.0: destructive pool format (typed FORMAT <id> is the
+    // first confirmation, this modal is the second), peer
+    // deletion, live migration start, migrated-mark clearing.
+    PoolCreate,
+    PoolAdd,
+    DeletePeer(String),
+    StartMigration(u32, String),
+    ClearMigrated(u32),
 }
 
 struct Snap {
@@ -1393,6 +1489,16 @@ impl Snap {
             mix(s.def.vcpu as u64);
             mix(s.def.ram_mib as u64);
             mix(s.def.autostart as u64);
+            for b in s
+                .def
+                .migrated_to
+                .bytes()
+                .chain(s.def.pool.bytes())
+                .chain(s.def.video.bytes())
+            {
+                mix(b as u64);
+            }
+            mix(s.def.spice_enabled as u64);
         }
         mix((self.host.load1 * 10.0) as u64);
         mix(self.host.mem_available_mib / 32);
@@ -1577,6 +1683,11 @@ enum FieldId {
     VncExternal,
     VncBind,
     VncPassword,
+    Pool,
+    Spice,
+    SpiceExternal,
+    SpicePassword,
+    MigratedClear,
     Sound,
     AudioBackend,
     AudioDevice,
@@ -1619,6 +1730,19 @@ enum FieldId {
     WatchdogHealthPort,
     Wol,
     TownsRom,
+    RetroCart,
+    SecureBoot,
+    Tpm,
+    FwEnabled(usize),
+    FwDirection(usize),
+    FwAction(usize),
+    FwProto(usize),
+    FwSrc(usize),
+    FwDst(usize),
+    FwPort(usize),
+    FwNote(usize),
+    FwDelete(usize),
+    FwAdd,
     Kernel,
     Initrd,
     KernelAppend,
@@ -1687,8 +1811,11 @@ const CPU_MODELS: [&str; 11] = [
 ];
 const DISK_BUSES: [&str; 5] = ["virtio", "ide", "sata", "scsi", "none"];
 const DISK_CACHES: [&str; 4] = ["none", "writeback", "writethrough", "unsafe"];
-const NIC_MODELS: [&str; 11] = ["virtio", "e1000", "rtl8139", "ne2k_isa", "ne2k_pci", "sungem", "sunhme", "lance", "pcnet", "onboard", "none"];
-const VIDEO_MODELS: [&str; 4] = ["std", "virtio", "cirrus", "none"];
+const NIC_MODELS: [&str; 11] = [
+    "virtio", "e1000", "rtl8139", "ne2k_isa", "ne2k_pci", "sungem", "sunhme", "lance", "pcnet",
+    "onboard", "none",
+];
+const VIDEO_MODELS: [&str; 5] = ["std", "virtio", "cirrus", "qxl", "none"];
 const SOUND_MODELS: [&str; 4] = ["none", "hda", "ac97", "sb16"];
 const USB_MODELS: [&str; 4] = ["none", "uhci", "ehci", "xhci"];
 const RTC_BASES: [&str; 2] = ["utc", "localtime"];
@@ -1761,6 +1888,76 @@ fn on_off(on: bool) -> &'static str {
     }
 }
 
+/// ROM-zip row (towns_rom, reused for the retro machines in
+/// v0.12.0): label/value follow the selected arch.
+fn rom_row_label(arch: &str) -> String {
+    if crate::retro::is_retro_arch(arch) {
+        format!("{} ROM zip", retro_short_label(arch))
+    } else {
+        "FM TOWNS ROM".into()
+    }
+}
+
+fn rom_row_value(def: &crate::vm::VmDef) -> String {
+    if !def.towns_rom.is_empty() {
+        return def.towns_rom.clone();
+    }
+    match crate::retro::spec_for_arch(&def.arch) {
+        Some(spec) if spec.rom_optional => {
+            "（未設定：ROMなしで起動可。実機ROM zipで精度向上）".into()
+        }
+        Some(_) => "（未設定・必須）Web GUI「イメージ」へROM zipをアップロード".into(),
+        None => "（未設定）Web GUI「イメージ」へROM zipをアップロード".into(),
+    }
+}
+
+fn cart_row_label(arch: &str) -> String {
+    match arch {
+        "msx" => "カートリッジ (cart1)".into(),
+        _ => format!("{} 起動メディア", retro_short_label(arch)),
+    }
+}
+
+fn cart_row_value(def: &crate::vm::VmDef) -> String {
+    if !def.retro_cart.is_empty() {
+        return def.retro_cart.clone();
+    }
+    match crate::retro::spec_for_arch(&def.arch) {
+        Some(spec) => {
+            let exts: Vec<&str> = spec
+                .media
+                .iter()
+                .flat_map(|m| m.extensions.iter().copied())
+                .collect();
+            format!("（なし）対応: {}", exts.join(" "))
+        }
+        None => "（なし）".into(),
+    }
+}
+
+fn pool_row_value(def: &crate::vm::VmDef) -> String {
+    if def.pool.is_empty() || def.pool == crate::pool::DEFAULT_POOL_ID {
+        return "既定プール（データパーティション）".into();
+    }
+    match crate::settings::get()
+        .pools
+        .iter()
+        .find(|p| p.id == def.pool)
+    {
+        Some(pool) => format!(
+            "{}（{} / {}）",
+            pool.name,
+            pool.id,
+            if pool.kind == "mirror" {
+                "mirror"
+            } else {
+                "single"
+            }
+        ),
+        None => format!("{}（未登録プール：保存できません）", def.pool),
+    }
+}
+
 /// Build the editor rows from the working copy. Selectable-row order
 /// is deterministic (integration tests drive the keyboard):
 /// name, guest OS, sockets, cores, threads, CPU model, RAM, balloon,
@@ -1810,20 +2007,31 @@ fn build_rows(def: &crate::vm::VmDef, is_new: bool) -> Vec<Row> {
     fld!(
         FieldId::Arch,
         "アーキテクチャ".into(),
-        format!("{}{}", crate::vm::arch_label(&def.arch),
-            match def.arch.as_str() { "x86_64" | "i386" => "", "fmtowns" => "（MAME）", _ => "（TCG・実機の1/5〜1/20速度）" }),
+        format!(
+            "{}{}",
+            crate::vm::arch_label(&def.arch),
+            arch_engine_suffix(&def.arch)
+        ),
         RowKind::Cycle
     );
     fld!(
         FieldId::TownsRom,
-        "FM TOWNS ROM".into(),
-        if def.towns_rom.is_empty() {
-            "（未設定）Web GUI「イメージ」へROM zipをアップロード".into()
-        } else {
-            def.towns_rom.clone()
-        },
+        rom_row_label(&def.arch),
+        rom_row_value(def),
         RowKind::Cycle
     );
+    if crate::retro::is_retro_arch(&def.arch) {
+        fld!(
+            FieldId::RetroCart,
+            cart_row_label(&def.arch),
+            cart_row_value(def),
+            RowKind::Cycle
+        );
+        if let Some(spec) = crate::retro::spec_for_arch(&def.arch) {
+            sec!(truncate_px(&format!("{}: {}", spec.label, spec.note), 760));
+            sec!(truncate_px(spec.rom_hint, 760));
+        }
+    }
     if is_new {
         fld!(
             FieldId::WizardBackToSteps,
@@ -1863,6 +2071,9 @@ fn build_rows(def: &crate::vm::VmDef, is_new: bool) -> Vec<Row> {
         match def.machine.as_str() {
             "q35" => "q35（GPUパススルー向け）".into(),
             "fmtowns" => "fmtowns（FM TOWNS / MAME）".into(),
+            "pc98" => "pc98（PC-98 / DOSBox-X）".into(),
+            "x68000" => "x68000（X68000 / MAME）".into(),
+            "msx" => "msx（MSX2 / MAME）".into(),
             _ => "pc (i440FX)".into(),
         },
         RowKind::Cycle
@@ -2063,7 +2274,11 @@ fn build_rows(def: &crate::vm::VmDef, is_new: bool) -> Vec<Row> {
     fld!(
         FieldId::Video,
         "ビデオ".into(),
-        def.video.clone(),
+        if def.video == "qxl" {
+            "qxl（SPICE向け・x86_64/i386のみ）".into()
+        } else {
+            def.video.clone()
+        },
         RowKind::Cycle
     );
     fld!(
@@ -2114,6 +2329,77 @@ fn build_rows(def: &crate::vm::VmDef, is_new: bool) -> Vec<Row> {
             def.vnc_password.clone()
         },
         RowKind::Text
+    );
+    fld!(
+        FieldId::Pool,
+        "ストレージプール".into(),
+        pool_row_value(def),
+        RowKind::Cycle
+    );
+    sec!(truncate_px(
+        "配置プールの変更は保存時に自前ディスクを移動します（停止中のみ）。プール作成は「ストレージ」→「プール」タブ。",
+        760
+    ));
+    fld!(
+        FieldId::Spice,
+        "SPICEコンソール".into(),
+        if def.spice_enabled {
+            format!(
+                "有効（Web GUIから接続・内部ポート {}）",
+                crate::spice::spice_internal_port(def.id)
+            )
+        } else if matches!(def.arch.as_str(), "x86_64" | "i386") {
+            "無効".into()
+        } else {
+            "無効（x86_64/i386のみ）".into()
+        },
+        RowKind::Toggle
+    );
+    fld!(
+        FieldId::SpiceExternal,
+        "外部SPICEを許可 (LAN)".into(),
+        if def.spice_external {
+            format!(
+                "許可（ホストIP:{}・専用パスワード）",
+                crate::spice::spice_port(def.id)
+            )
+        } else {
+            "不許可（localhostのみ）".into()
+        },
+        RowKind::Toggle
+    );
+    fld!(
+        FieldId::SpicePassword,
+        "SPICEパスワード (8-32文字)".into(),
+        if def.spice_password.is_empty() {
+            "（未設定：SPICEを有効にすると自動生成）".into()
+        } else {
+            // Physical console surface, same as the VNC
+            // password above: readable here, never logged.
+            def.spice_password.clone()
+        },
+        RowKind::Text
+    );
+    sec!(truncate_px(
+        "本体GUIのコンソールはVNCのままです（フレームバッファ直描画でSPICEクライアント描画基盤がないため、同一画面をVNCで操作します）。",
+        760
+    ));
+    sec!(truncate_px(
+        "SPICEはWeb GUI（spice-html5）と外部クライアント（virt-viewer等）向けです。QXLビデオ＋ゲストのspice-vdagent推奨。",
+        760
+    ));
+    fld!(
+        FieldId::MigratedClear,
+        "移行済みマーク".into(),
+        if def.migrated_to.is_empty() {
+            "（なし）".into()
+        } else {
+            format!(
+                "{} へ移行済み（Enterで解除を予約・保存で確定）",
+                def.migrated_to
+            )
+        },
+        RowKind::Action
     );
     sec!("デバイス");
     fld!(
@@ -2337,6 +2623,129 @@ fn build_rows(def: &crate::vm::VmDef, is_new: bool) -> Vec<Row> {
         format!("{} 秒", def.boot_delay_secs),
         RowKind::Stepper
     );
+    sec!("セキュリティ（Secure Boot / TPM・Windows 11向け）");
+    fld!(
+        FieldId::SecureBoot,
+        "Secure Boot".into(),
+        if def.secure_boot {
+            "有効（UEFI+q35必須・切替でNVRAM再作成）".into()
+        } else {
+            "無効".into()
+        },
+        RowKind::Toggle
+    );
+    fld!(
+        FieldId::Tpm,
+        "TPM".into(),
+        format!(
+            "{}{}",
+            tpm_label(&def.tpm),
+            if def.tpm == "none" || def.tpm.is_empty() {
+                ""
+            } else {
+                "（状態はVMと一緒に保存・複製時は新規）"
+            }
+        ),
+        RowKind::Cycle
+    );
+    sec!(format!(
+        "VMファイアウォール（{}件・ブリッジNICのみ適用・既定は全許可）",
+        def.fw_rules.len()
+    ));
+    for warning in crate::ops2::fw_warnings(def, &def.fw_rules) {
+        sec!(truncate_px(&format!("注意: {warning}"), 760));
+    }
+    for (i, rule) in def.fw_rules.iter().enumerate() {
+        sec!(format!("FW{}: {}", i + 1, rule.describe()));
+        fld!(
+            FieldId::FwEnabled(i),
+            format!("FW{} 有効", i + 1),
+            on_off(rule.enabled).into(),
+            RowKind::Toggle
+        );
+        fld!(
+            FieldId::FwDirection(i),
+            format!("FW{} 方向", i + 1),
+            match rule.direction.as_str() {
+                "in" => "受信（外→ゲスト）".into(),
+                "both" => "送受信".into(),
+                _ => "送信（ゲスト→外）".into(),
+            },
+            RowKind::Cycle
+        );
+        fld!(
+            FieldId::FwAction(i),
+            format!("FW{} 動作", i + 1),
+            if rule.action == "accept" {
+                "許可（後ろの拒否への例外）".into()
+            } else {
+                "拒否".into()
+            },
+            RowKind::Cycle
+        );
+        fld!(
+            FieldId::FwProto(i),
+            format!("FW{} プロトコル", i + 1),
+            if rule.proto == "any" {
+                "すべて".into()
+            } else {
+                rule.proto.to_uppercase()
+            },
+            RowKind::Cycle
+        );
+        fld!(
+            FieldId::FwSrc(i),
+            format!("FW{} 送信元CIDR", i + 1),
+            if rule.src.is_empty() {
+                "（すべて）例 192.168.1.0/24".into()
+            } else {
+                rule.src.clone()
+            },
+            RowKind::Text
+        );
+        fld!(
+            FieldId::FwDst(i),
+            format!("FW{} 宛先CIDR", i + 1),
+            if rule.dst.is_empty() {
+                "（すべて）例 10.0.0.0/8".into()
+            } else {
+                rule.dst.clone()
+            },
+            RowKind::Text
+        );
+        fld!(
+            FieldId::FwPort(i),
+            format!("FW{} 宛先ポート", i + 1),
+            if rule.dst_port.is_empty() {
+                "（すべて）例 443 / 8000-8010".into()
+            } else {
+                rule.dst_port.clone()
+            },
+            RowKind::Text
+        );
+        fld!(
+            FieldId::FwNote(i),
+            format!("FW{} メモ", i + 1),
+            if rule.note.is_empty() {
+                "（なし）".into()
+            } else {
+                rule.note.clone()
+            },
+            RowKind::Text
+        );
+        fld!(
+            FieldId::FwDelete(i),
+            format!("FW{} 削除", i + 1),
+            "このルールを削除".into(),
+            RowKind::Action
+        );
+    }
+    fld!(
+        FieldId::FwAdd,
+        "FWルール追加".into(),
+        format!("現在 {} 件（最大64件）", def.fw_rules.len()),
+        RowKind::Action
+    );
     sec!("自動起動");
     fld!(
         FieldId::Autostart,
@@ -2493,8 +2902,9 @@ const WIZARD_STEPS: [&str; 7] = [
     "ネット",
     "確認",
 ];
-const WIZARD_PRESETS: [&str; 9] = [
-    "tokios", "sabaos", "linux", "windows", "freebsd", "legacy", "dos", "fmtowns", "other",
+const WIZARD_PRESETS: [&str; 12] = [
+    "tokios", "sabaos", "linux", "windows", "freebsd", "legacy", "dos", "fmtowns", "pc98",
+    "x68000", "msx", "other",
 ];
 const WIZARD_MEDIA_KINDS: [&str; 4] = ["none", "iso", "img", "template"];
 
@@ -2508,6 +2918,9 @@ fn wizard_preset_label(v: &str) -> String {
         "legacy" => "レガシーBIOS（BIOS/IDE/rtl8139）".into(),
         "dos" => "DOS（BIOS/64MiB/IDE/NE2000 ISA/SB16）".into(),
         "fmtowns" => "FM TOWNS（MAME/4MiB/CD+FD+SCSI HDD/ROM持ち込み）".into(),
+        "pc98" => "PC-98（DOSBox-X/16MiB/ROM不要・任意ROM zip）".into(),
+        "x68000" => "X68000（MAME/4MiB/ROM持ち込み必須）".into(),
+        "msx" => "MSX2（MAME/1MiB/C-BIOS同梱・カートリッジ）".into(),
         "other" => "その他（UEFI/2GiB/virtio）".into(),
         other => other.to_string(),
     }
@@ -2558,8 +2971,11 @@ fn build_wizard_rows(ui: &Ui, def: &crate::vm::VmDef, step: usize) -> Vec<Row> {
             fld!(
                 FieldId::Arch,
                 "アーキテクチャ".into(),
-                format!("{}{}", crate::vm::arch_label(&def.arch),
-                    match def.arch.as_str() { "x86_64" | "i386" => "", "fmtowns" => "（MAME）", _ => "（TCG・実機の1/5〜1/20速度）" }),
+                format!(
+                    "{}{}",
+                    crate::vm::arch_label(&def.arch),
+                    arch_engine_suffix(&def.arch)
+                ),
                 RowKind::Cycle
             );
             fld!(
@@ -2568,17 +2984,28 @@ fn build_wizard_rows(ui: &Ui, def: &crate::vm::VmDef, step: usize) -> Vec<Row> {
                 wizard_preset_label(&ui.edit_preset),
                 RowKind::Cycle
             );
-            if def.arch == "fmtowns" || ui.edit_preset == "fmtowns" {
+            if def.arch == "fmtowns"
+                || ui.edit_preset == "fmtowns"
+                || crate::retro::is_retro_arch(&def.arch)
+                || crate::retro::is_retro_arch(&ui.edit_preset)
+            {
                 fld!(
                     FieldId::TownsRom,
-                    "FM TOWNS ROM".into(),
-                    if def.towns_rom.is_empty() {
-                        "（未設定）Web GUI「イメージ」へROM zipをアップロード".into()
-                    } else {
-                        def.towns_rom.clone()
-                    },
+                    rom_row_label(&def.arch),
+                    rom_row_value(def),
                     RowKind::Cycle
                 );
+            }
+            if crate::retro::is_retro_arch(&def.arch) {
+                fld!(
+                    FieldId::RetroCart,
+                    cart_row_label(&def.arch),
+                    cart_row_value(def),
+                    RowKind::Cycle
+                );
+                if let Some(spec) = crate::retro::spec_for_arch(&def.arch) {
+                    sec!(truncate_px(spec.rom_hint, 760));
+                }
             }
             fld!(
                 FieldId::Firmware,
@@ -2709,10 +3136,13 @@ fn build_wizard_rows(ui: &Ui, def: &crate::vm::VmDef, step: usize) -> Vec<Row> {
             fld!(
                 FieldId::Machine,
                 "マシンタイプ".into(),
-                if def.machine == "q35" {
-                    "q35（GPUパススルー向け）".into()
-                } else {
-                    "pc".into()
+                match def.machine.as_str() {
+                    "q35" => "q35（GPUパススルー向け）".into(),
+                    "fmtowns" => "fmtowns（FM TOWNS）".into(),
+                    "pc98" => "pc98（PC-98）".into(),
+                    "x68000" => "x68000（X68000）".into(),
+                    "msx" => "msx（MSX2）".into(),
+                    _ => "pc".into(),
                 },
                 RowKind::Cycle
             );
@@ -2882,6 +3312,28 @@ fn build_wizard_rows(ui: &Ui, def: &crate::vm::VmDef, step: usize) -> Vec<Row> {
                 RowKind::Action
             );
             fld!(
+                FieldId::WizardGoto(0),
+                "セキュリティ/レトロ".into(),
+                format!(
+                    "{} / Secure Boot{} / {} / FW{}件{}{}",
+                    crate::vm::arch_label(&def.arch),
+                    if def.secure_boot { "有効" } else { "無効" },
+                    tpm_label(&def.tpm),
+                    def.fw_rules.len(),
+                    if def.towns_rom.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" / ROM {}", def.towns_rom)
+                    },
+                    if def.retro_cart.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" / メディア {}", def.retro_cart)
+                    }
+                ),
+                RowKind::Action
+            );
+            fld!(
                 FieldId::WizardStartAfter,
                 "作成後に起動".into(),
                 on_off(ui.edit_start_after).into(),
@@ -2969,7 +3421,10 @@ fn apply_wizard_media(ui: &mut Ui) {
                     }
                 }
             }
-            if !matches!(ui.edit_preset.as_str(), "legacy" | "dos" | "fmtowns") {
+            if !matches!(
+                ui.edit_preset.as_str(),
+                "legacy" | "dos" | "fmtowns" | "pc98" | "x68000" | "msx"
+            ) {
                 def.firmware = "uefi".into();
             }
             def.boot_order = "disk,cdrom,network".into();
@@ -2986,7 +3441,10 @@ fn apply_wizard_media(ui: &mut Ui) {
                     d0.size_gib = d0.size_gib.max((*gib).max(1));
                 }
             }
-            if !matches!(ui.edit_preset.as_str(), "legacy" | "dos" | "fmtowns") {
+            if !matches!(
+                ui.edit_preset.as_str(),
+                "legacy" | "dos" | "fmtowns" | "pc98" | "x68000" | "msx"
+            ) {
                 def.firmware = "uefi".into();
             }
             def.boot_order = "disk,cdrom,network".into();
@@ -3066,6 +3524,24 @@ struct Drag {
 struct EditResult {
     is_new: bool,
     result: Result<(u32, String), String>,
+}
+
+/// Cached pool statuses + candidate disks. pool_status() shells
+/// out to `btrfs device stats` (15s timeout per pool), so it is
+/// collected on a worker and refreshed on tab open / after an
+/// operation / manually, never per frame.
+struct PoolCache {
+    statuses: Vec<crate::pool::PoolStatus>,
+    candidates: Vec<crate::pool::PoolDiskInfo>,
+    at: Instant,
+}
+
+/// Results from the v0.13.0 worker (pool create/add/remount,
+/// peer check, replication): one busy slot serializes them so
+/// config writes and destructive disk work never overlap.
+enum V013Msg {
+    Done(String),
+    Pools(Vec<crate::pool::PoolStatus>, Vec<crate::pool::PoolDiskInfo>),
 }
 
 struct Ui {
@@ -3156,12 +3632,155 @@ struct Ui {
     gui_frame_ms: f32,
     gui_fps: u32,
     ifaces_cache: (Vec<crate::hostdev::IfaceInfo>, Instant),
+    // v0.12.0 operations tabs. Heavy collection (setup facts,
+    // external-device scan, history file) is cached and refreshed
+    // at most every 5s while those tabs render, never per frame;
+    // blocking work (diag bundle / notify / external copy) runs on
+    // a worker and reports back through ops2_rx.
+    ops2_cache: Option<Ops2Cache>,
+    ops2_result: String,
+    ops2_busy: bool,
+    ops2_tx: Sender<String>,
+    ops2_rx: std::sync::mpsc::Receiver<String>,
+    ext_selected: Option<String>,
+    hist_range: usize, // 0 = 24h, 1 = 7d, 2 = all retained
+    edit_retro_media: Vec<String>,
+    // v0.13.0 pools / peers / migration / replication.
+    storage_tab: usize, // 0 = overview, 1 = pools
+    pool_selected: Option<String>,
+    pool_mode: usize, // 0 = create, 1 = add device
+    pool_scroll: usize,
+    cand_scroll: usize,
+    pool_cache: Option<PoolCache>,
+    pool_loading: bool,
+    pool_form_id: String,
+    pool_form_name: String,
+    pool_form_kind: String, // "single" | "mirror"
+    pool_form_members: Vec<String>,
+    pool_form_confirm: String,
+    peer_selected: Option<String>,
+    peer_subtab: usize, // 0 = peers, 1 = migration/replication
+    peer_scroll: usize,
+    peer_form_id: String,
+    peer_form_name: String,
+    peer_form_address: String,
+    peer_form_token: String,
+    replica_interval_hours: u32,
+    replica_selected: Option<(u32, String)>,
+    replica_scroll: usize,
+    form_edit: Option<FormField>,
+    v013_busy: bool,
+    v013_result: String,
+    v013_tx: Sender<V013Msg>,
+    v013_rx: std::sync::mpsc::Receiver<V013Msg>,
+    /// migrated_to as loaded into the editor, so the clear
+    /// action can toggle back before saving.
+    edit_migrated_orig: String,
+}
+
+/// Cached v0.12.0 operations data for the Backup/運用 window.
+struct Ops2Cache {
+    at: Instant,
+    setup: crate::ops2::SetupProgress,
+    live_mode: bool,
+    kvm_guide: Vec<String>,
+    ext_candidates: Vec<crate::ops2::ExtCandidate>,
+    history: Vec<crate::ops2::HistorySample>,
+}
+
+fn refresh_ops2_cache(ui: &mut Ui) {
+    let stale = ui
+        .ops2_cache
+        .as_ref()
+        .map(|c| c.at.elapsed() >= Duration::from_secs(5))
+        .unwrap_or(true);
+    if !stale {
+        return;
+    }
+    let settings = crate::settings::get();
+    let facts = crate::ops2::collect_setup_facts(
+        &settings.notify,
+        &settings.ext_backup,
+        settings.setup_ack_kvm_tcg,
+    );
+    let live_mode = facts.live_mode;
+    ui.ops2_cache = Some(Ops2Cache {
+        at: Instant::now(),
+        setup: crate::ops2::evaluate_setup(&facts),
+        live_mode,
+        kvm_guide: crate::ops2::kvm_guide(&crate::vm::kvm_probe(), &crate::hostdev::virt_info()),
+        ext_candidates: crate::ops2::list_ext_candidates(),
+        history: crate::ops2::load_history(&crate::vm::data_dir()),
+    });
+}
+
+/// Word-wrap by pixel width (Japanese has no spaces to break on,
+/// so wrap per character). At most `max_lines` lines; the last
+/// line is truncated with an ellipsis when text remains.
+fn wrap_px(text: &str, max_w: i32, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in text.lines() {
+        let mut cur = String::new();
+        for ch in part.chars() {
+            let mut cand = cur.clone();
+            cand.push(ch);
+            if !cur.is_empty() && text_width(&cand, 1) > max_w {
+                lines.push(cur);
+                cur = ch.to_string();
+                if lines.len() >= max_lines {
+                    break;
+                }
+            } else {
+                cur = cand;
+            }
+        }
+        if lines.len() >= max_lines {
+            break;
+        }
+        lines.push(cur);
+        if lines.len() >= max_lines {
+            break;
+        }
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+    }
+    lines
+}
+
+fn tpm_label(v: &str) -> String {
+    match v {
+        "tpm2-tis" => "TPM 2.0 (TIS・推奨)".into(),
+        "tpm2-crb" => "TPM 2.0 (CRB)".into(),
+        "tpm1.2-tis" => "TPM 1.2 (TIS・旧ゲスト用)".into(),
+        _ => "なし".into(),
+    }
+}
+
+fn retro_short_label(arch: &str) -> &'static str {
+    match arch {
+        "pc98" => "PC-98",
+        "x68000" => "X68000",
+        "msx" => "MSX",
+        _ => "レトロ機",
+    }
+}
+
+fn arch_engine_suffix(arch: &str) -> &'static str {
+    match arch {
+        "x86_64" | "i386" => "",
+        "fmtowns" | "x68000" | "msx" => "（MAME）",
+        "pc98" => "（DOSBox-X）",
+        _ => "（TCG・実機の1/5〜1/20速度）",
+    }
 }
 
 impl Ui {
     fn new(screen: (i32, i32), fb_size: (i32, i32), ui_scale: f32) -> Ui {
         let (console_tx, console_rx) = channel::<ConsoleShot>();
         let (edit_tx, edit_rx) = channel::<EditResult>();
+        let (ops2_tx, ops2_rx) = channel::<String>();
+        let (v013_tx, v013_rx) = channel::<V013Msg>();
         Ui {
             screen,
             fb_size,
@@ -3235,6 +3854,42 @@ impl Ui {
             gui_frame_ms: 0.0,
             gui_fps: 0,
             ifaces_cache: (Vec::new(), Instant::now() - Duration::from_secs(10)),
+            ops2_cache: None,
+            ops2_result: String::new(),
+            ops2_busy: false,
+            ops2_tx,
+            ops2_rx,
+            ext_selected: None,
+            hist_range: 0,
+            edit_retro_media: Vec::new(),
+            storage_tab: 0,
+            pool_selected: None,
+            pool_mode: 0,
+            pool_scroll: 0,
+            cand_scroll: 0,
+            pool_cache: None,
+            pool_loading: false,
+            pool_form_id: String::new(),
+            pool_form_name: String::new(),
+            pool_form_kind: "single".into(),
+            pool_form_members: Vec::new(),
+            pool_form_confirm: String::new(),
+            peer_selected: None,
+            peer_subtab: 0,
+            peer_scroll: 0,
+            peer_form_id: String::new(),
+            peer_form_name: String::new(),
+            peer_form_address: String::new(),
+            peer_form_token: String::new(),
+            replica_interval_hours: 24,
+            replica_selected: None,
+            replica_scroll: 0,
+            form_edit: None,
+            v013_busy: false,
+            v013_result: String::new(),
+            v013_tx,
+            v013_rx,
+            edit_migrated_orig: String::new(),
         }
     }
 
@@ -3300,6 +3955,15 @@ impl Ui {
 
     fn close_app(&mut self, app: App) {
         self.windows.retain(|w| w.app != app);
+        if self.form_edit.map(|f| f.app()) == Some(app) {
+            self.form_edit = None;
+        }
+        if app == App::Backup {
+            self.peer_form_token.clear();
+        }
+        if app == App::Storage {
+            self.pool_form_confirm.clear();
+        }
         if app == App::Settings {
             self.edit_def = None;
             self.text_edit = None;
@@ -3387,6 +4051,7 @@ fn open_editor(ui: &mut Ui, snap: &Snap, is_new: bool) {
         status.def.clone()
     };
     def.normalize();
+    ui.edit_migrated_orig = def.migrated_to.clone();
     ui.edit_def = Some(def);
     ui.edit_is_new = is_new;
     ui.edit_row = 0;
@@ -3414,6 +4079,10 @@ fn open_editor(ui: &mut Ui, snap: &Snap, is_new: bool) {
     ui.edit_roms = crate::vm::list_media_all()
         .into_iter()
         .filter(|m| m.kind == "rom")
+        .map(|m| m.name)
+        .collect();
+    ui.edit_retro_media = crate::vm::list_media_all()
+        .into_iter()
         .map(|m| m.name)
         .collect();
     // Creation starts in the step wizard; editing uses the full editor.
@@ -3535,9 +4204,7 @@ fn save_editor(ui: &mut Ui, snap: &Snap) {
             if is_new && start_after {
                 match crate::vm::start_vm(saved.id) {
                     Ok(_) => message.push_str("（起動しました）"),
-                    Err(e) => {
-                        message.push_str(&format!("。ただし起動に失敗しました: {e}"))
-                    }
+                    Err(e) => message.push_str(&format!("。ただし起動に失敗しました: {e}")),
                 }
             }
             (saved.id, message)
@@ -3623,7 +4290,28 @@ fn start_text_edit(ui: &mut Ui, field: &FieldId) {
             .unwrap_or_default(),
         FieldId::AudioDevice => def.audio_device.clone(),
         FieldId::VncPassword => def.vnc_password.clone(),
+        FieldId::SpicePassword => def.spice_password.clone(),
         FieldId::UsbPassthrough => def.usb_passthrough.join(","),
+        FieldId::FwSrc(i) => def
+            .fw_rules
+            .get(*i)
+            .map(|r| r.src.clone())
+            .unwrap_or_default(),
+        FieldId::FwDst(i) => def
+            .fw_rules
+            .get(*i)
+            .map(|r| r.dst.clone())
+            .unwrap_or_default(),
+        FieldId::FwPort(i) => def
+            .fw_rules
+            .get(*i)
+            .map(|r| r.dst_port.clone())
+            .unwrap_or_default(),
+        FieldId::FwNote(i) => def
+            .fw_rules
+            .get(*i)
+            .map(|r| r.note.clone())
+            .unwrap_or_default(),
         _ => return,
     };
     ui.text_edit = Some(TextEdit {
@@ -3710,11 +4398,17 @@ fn commit_text_edit(ui: &mut Ui) -> bool {
                 let pw = buffer.trim().to_string();
                 if !pw.is_empty() && !crate::vm::valid_vnc_password(&pw) {
                     return Err(
-                        "外部VNCパスワードは4〜8文字の半角英数記号（空白・=・,・;不可）です"
-                            .into(),
+                        "外部VNCパスワードは4〜8文字の半角英数記号（空白・=・,・;不可）です".into(),
                     );
                 }
                 def.vnc_password = pw;
+            }
+            FieldId::SpicePassword => {
+                let pw = buffer.trim().to_string();
+                if !pw.is_empty() && !crate::spice::valid_spice_password(&pw) {
+                    return Err("SPICEパスワードは英数字8〜32文字です（空欄で自動生成）".into());
+                }
+                def.spice_password = pw;
             }
             FieldId::UsbPassthrough => {
                 let entries: Vec<String> = buffer
@@ -3730,6 +4424,20 @@ fn commit_text_edit(ui: &mut Ui) -> bool {
                     }
                 }
                 def.usb_passthrough = entries;
+            }
+            FieldId::FwSrc(i) | FieldId::FwDst(i) | FieldId::FwPort(i) | FieldId::FwNote(i) => {
+                let Some(rule) = def.fw_rules.get_mut(*i) else {
+                    return Err("対象のFWルールがありません".into());
+                };
+                let mut cand = rule.clone();
+                match field {
+                    FieldId::FwSrc(_) => cand.src = buffer.trim().to_string(),
+                    FieldId::FwDst(_) => cand.dst = buffer.trim().to_string(),
+                    FieldId::FwPort(_) => cand.dst_port = buffer.trim().to_string(),
+                    _ => cand.note = buffer.trim().to_string(),
+                }
+                cand.validate()?;
+                *rule = cand;
             }
             _ => {}
         }
@@ -3803,8 +4511,18 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
                 let keep_name = def.name.clone();
                 let keep_id = def.id;
                 if let Err(e) = crate::vm::apply_guest_preset(def, &next) {
-                    ui.edit_error = e;
-                    return;
+                    // Retro presets are arch presets first: if the
+                    // core has no guest preset for them, applying
+                    // the arch preset is the whole setup.
+                    if crate::retro::is_retro_arch(&next) {
+                        if let Err(e2) = crate::vm::apply_arch_preset(def, &next) {
+                            ui.edit_error = e2;
+                            return;
+                        }
+                    } else {
+                        ui.edit_error = e;
+                        return;
+                    }
                 }
                 def.name = keep_name;
                 def.id = keep_id;
@@ -3865,6 +4583,8 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
     let kernel_images = ui.edit_kernel_images.clone();
     let floppies = ui.edit_floppies.clone();
     let roms = ui.edit_roms.clone();
+    let retro_media = ui.edit_retro_media.clone();
+    let migrated_orig = ui.edit_migrated_orig.clone();
     let mut error = String::new();
     {
         let Some(def) = &mut ui.edit_def else { return };
@@ -3880,7 +4600,12 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
             | FieldId::PciRomfile(_)
             | FieldId::AudioDevice
             | FieldId::VncPassword
-            | FieldId::UsbPassthrough => {
+            | FieldId::SpicePassword
+            | FieldId::UsbPassthrough
+            | FieldId::FwSrc(_)
+            | FieldId::FwDst(_)
+            | FieldId::FwPort(_)
+            | FieldId::FwNote(_) => {
                 if activate {
                     // Handled below, outside the def borrow.
                 }
@@ -3894,7 +4619,9 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
             FieldId::TownsRom => {
                 let mut options: Vec<String> = vec![String::new()];
                 for name in &roms {
-                    if !options.contains(name) { options.push(name.clone()); }
+                    if !options.contains(name) {
+                        options.push(name.clone());
+                    }
                 }
                 if !def.towns_rom.is_empty() && !options.contains(&def.towns_rom) {
                     options.push(def.towns_rom.clone());
@@ -3902,16 +4629,143 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
                 let refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
                 def.towns_rom = cycle(&refs, &def.towns_rom.clone(), dir);
             }
+            FieldId::RetroCart => {
+                let mut options: Vec<String> = vec![String::new()];
+                if let Some(spec) = crate::retro::spec_for_arch(&def.arch) {
+                    for name in &retro_media {
+                        let lower = name.to_lowercase();
+                        let ok = spec
+                            .media
+                            .iter()
+                            .flat_map(|m| m.extensions.iter())
+                            .any(|ext| lower.ends_with(ext));
+                        if ok && !options.contains(name) {
+                            options.push(name.clone());
+                        }
+                    }
+                }
+                if !def.retro_cart.is_empty() && !options.contains(&def.retro_cart) {
+                    options.push(def.retro_cart.clone());
+                }
+                if options.len() == 1 {
+                    error =
+                        "選択できるメディアがありません（Web GUIの「イメージ」からアップロード）"
+                            .into();
+                } else {
+                    let refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
+                    def.retro_cart = cycle(&refs, &def.retro_cart.clone(), dir);
+                }
+            }
+            FieldId::SecureBoot => {
+                if def.secure_boot {
+                    def.secure_boot = false;
+                } else {
+                    // Secure Boot requires x86_64 + UEFI + q35
+                    // (SMM); align the working copy instead of
+                    // failing at save, and refuse other arches.
+                    let cfg = crate::secboot::SecBootCfg::new(
+                        true,
+                        crate::secboot::TpmKind::parse(&def.tpm).unwrap_or_default(),
+                    );
+                    match cfg.validate(&def.arch, "uefi", "q35") {
+                        Ok(()) => {
+                            def.secure_boot = true;
+                            def.firmware = "uefi".into();
+                            def.machine = "q35".into();
+                            error = "Secure Boot有効化に合わせUEFI+q35にしました（切替時はNVRAMが再作成されます）".into();
+                        }
+                        Err(e) => error = e,
+                    }
+                }
+            }
+            FieldId::Tpm => {
+                let next = cycle(
+                    &["none", "tpm2-tis", "tpm2-crb", "tpm1.2-tis"],
+                    if def.tpm.is_empty() { "none" } else { &def.tpm },
+                    dir,
+                );
+                let kind = crate::secboot::TpmKind::parse(&next).unwrap_or_default();
+                let cfg = crate::secboot::SecBootCfg::new(def.secure_boot, kind);
+                match cfg.validate(&def.arch, &def.firmware, &def.machine) {
+                    Ok(()) => def.tpm = kind.as_str().to_string(),
+                    Err(e) => {
+                        // Keep the old value; say why (e.g. TPM on a
+                        // retro/ARM guest, or Secure Boot already on
+                        // with a non-q35 machine edited afterwards).
+                        if kind == crate::secboot::TpmKind::None {
+                            def.tpm = kind.as_str().to_string();
+                        } else {
+                            error = e;
+                        }
+                    }
+                }
+            }
+            FieldId::FwEnabled(i) => {
+                if let Some(rule) = def.fw_rules.get_mut(*i) {
+                    rule.enabled = !rule.enabled;
+                }
+            }
+            FieldId::FwDirection(i) => {
+                if let Some(rule) = def.fw_rules.get_mut(*i) {
+                    rule.direction = cycle(&["out", "in", "both"], &rule.direction.clone(), dir);
+                }
+            }
+            FieldId::FwAction(i) => {
+                if let Some(rule) = def.fw_rules.get_mut(*i) {
+                    rule.action = cycle(&["drop", "accept"], &rule.action.clone(), dir);
+                }
+            }
+            FieldId::FwProto(i) => {
+                if let Some(rule) = def.fw_rules.get_mut(*i) {
+                    let next = cycle(&["any", "tcp", "udp", "icmp"], &rule.proto.clone(), dir);
+                    // A port with any/icmp is invalid; clear it
+                    // when leaving tcp/udp so save cannot fail.
+                    if !matches!(next.as_str(), "tcp" | "udp") {
+                        rule.dst_port.clear();
+                    }
+                    rule.proto = next;
+                }
+            }
+            FieldId::FwDelete(i) => {
+                if activate && *i < def.fw_rules.len() {
+                    def.fw_rules.remove(*i);
+                }
+            }
+            FieldId::FwAdd => {
+                if activate {
+                    if def.fw_rules.len() >= 64 {
+                        error = "ファイアウォールルールは1VMあたり64件までです".into();
+                    } else {
+                        def.fw_rules.push(crate::ops2::VmFwRule::default());
+                    }
+                }
+            }
             FieldId::Arch => {
                 let ids: Vec<&str> = crate::vm::ARCHES.iter().map(|a| a.id).collect();
                 let next = cycle(&ids, &def.arch, dir);
                 let _ = crate::vm::apply_arch_preset(def, &next);
+                if !matches!(def.arch.as_str(), "x86_64" | "i386")
+                    && (def.video == "qxl" || def.spice_enabled)
+                {
+                    if def.video == "qxl" {
+                        def.video = "std".into();
+                    }
+                    def.spice_enabled = false;
+                    def.spice_external = false;
+                    error = "QXL/SPICEはx86_64/i386のみのため無効化しました".into();
+                }
             }
             FieldId::Sockets => def.sockets = step(def.sockets, dir, 1, 1, 16),
             FieldId::Cores => def.cores = step(def.cores, dir, 1, 1, 64),
             FieldId::Threads => def.threads = step(def.threads, dir, 1, 1, 8),
             FieldId::CpuModel => def.cpu_model = cycle(&CPU_MODELS, &def.cpu_model, dir),
-            FieldId::Machine => def.machine = cycle(&["pc", "q35", "fmtowns"], &def.machine, dir),
+            FieldId::Machine => {
+                def.machine = cycle(
+                    &["pc", "q35", "fmtowns", "pc98", "x68000", "msx"],
+                    &def.machine,
+                    dir,
+                )
+            }
             FieldId::NestedVirt => def.nested_virt = !def.nested_virt,
             FieldId::HvEnlighten => {
                 def.hv_enlighten = cycle(&["auto", "on", "off"], &def.hv_enlighten, dir)
@@ -3919,6 +4773,8 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
             FieldId::Ram => {
                 if def.arch == "fmtowns" {
                     def.ram_mib = step(def.ram_mib, dir, 1, 1, 6)
+                } else if let Some(spec) = crate::retro::spec_for_arch(&def.arch) {
+                    def.ram_mib = step(def.ram_mib, dir, 1, 1, spec.max_ram_mib.max(1) as i64)
                 } else {
                     let amount = if def.ram_mib < 128 { 16 } else { 256 };
                     def.ram_mib = step(def.ram_mib, dir, amount, 16, 262144)
@@ -4106,7 +4962,16 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
                     }
                 }
             }
-            FieldId::Video => def.video = cycle(&VIDEO_MODELS, &def.video, dir),
+            FieldId::Video => {
+                // qxl is x86-only; skip it in the cycle elsewhere
+                // so an invalid combination cannot be picked.
+                let mut next = cycle(&VIDEO_MODELS, &def.video, dir);
+                if next == "qxl" && !matches!(def.arch.as_str(), "x86_64" | "i386") {
+                    next = cycle(&VIDEO_MODELS, &next, dir);
+                    error = "QXLビデオはx86_64/i386ゲストのみです".into();
+                }
+                def.video = next;
+            }
             FieldId::Vram => def.vram_mib = step(def.vram_mib, dir, 4, 4, 256),
             FieldId::Vnc => def.vnc_enabled = !def.vnc_enabled,
             FieldId::VncExternal => {
@@ -4118,8 +4983,61 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
                     }
                 }
             }
-            FieldId::VncBind => {
-                def.vnc_bind = cycle(&["host", "all"], &def.vnc_bind.clone(), dir)
+            FieldId::VncBind => def.vnc_bind = cycle(&["host", "all"], &def.vnc_bind.clone(), dir),
+            FieldId::Pool => {
+                let mut options: Vec<String> = vec![crate::pool::DEFAULT_POOL_ID.into()];
+                for pool in crate::settings::get().pools {
+                    if !options.contains(&pool.id) {
+                        options.push(pool.id);
+                    }
+                }
+                if !def.pool.is_empty() && !options.contains(&def.pool) {
+                    options.push(def.pool.clone());
+                }
+                let refs: Vec<&str> = options.iter().map(|v| v.as_str()).collect();
+                let current = if def.pool.is_empty() {
+                    crate::pool::DEFAULT_POOL_ID.to_string()
+                } else {
+                    def.pool.clone()
+                };
+                def.pool = cycle(&refs, &current, dir);
+            }
+            FieldId::Spice => {
+                if def.spice_enabled {
+                    def.spice_enabled = false;
+                    def.spice_external = false;
+                } else if matches!(def.arch.as_str(), "x86_64" | "i386") {
+                    def.spice_enabled = true;
+                    if def.spice_password.is_empty() {
+                        def.spice_password = crate::spice::generate_spice_password();
+                    }
+                } else {
+                    error = "SPICEコンソールはx86_64/i386ゲストのみです".into();
+                }
+            }
+            FieldId::SpiceExternal => {
+                if def.spice_external {
+                    def.spice_external = false;
+                } else if matches!(def.arch.as_str(), "x86_64" | "i386") {
+                    def.spice_external = true;
+                    def.spice_enabled = true;
+                    if def.spice_password.is_empty() {
+                        def.spice_password = crate::spice::generate_spice_password();
+                    }
+                } else {
+                    error = "SPICEコンソールはx86_64/i386ゲストのみです".into();
+                }
+            }
+            FieldId::MigratedClear => {
+                if activate {
+                    if migrated_orig.is_empty() {
+                        error = "移行済みマークはありません".into();
+                    } else if def.migrated_to.is_empty() {
+                        def.migrated_to = migrated_orig.clone();
+                    } else {
+                        def.migrated_to.clear();
+                    }
+                }
             }
             FieldId::Sound => def.sound = cycle(&SOUND_MODELS, &def.sound, dir),
             FieldId::Usb => def.usb = cycle(&USB_MODELS, &def.usb, dir),
@@ -4277,8 +5195,11 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
                 def.watchdog_backoff_secs = step(def.watchdog_backoff_secs, dir, 5, 1, 3600)
             }
             FieldId::WatchdogHealth => {
-                def.watchdog_health =
-                    cycle(&["process", "qmp", "tcp"], &def.watchdog_health.clone(), dir)
+                def.watchdog_health = cycle(
+                    &["process", "qmp", "tcp"],
+                    &def.watchdog_health.clone(),
+                    dir,
+                )
             }
             FieldId::WatchdogHealthPort => {
                 let cur = def.watchdog_health_port as u32;
@@ -4320,7 +5241,13 @@ fn adjust_field(ui: &mut Ui, snap: &Snap, field: &FieldId, delta: i32, activate:
                 | FieldId::NicBridge(_)
                 | FieldId::PciRomfile(_)
                 | FieldId::AudioDevice
+                | FieldId::VncPassword
+                | FieldId::SpicePassword
                 | FieldId::UsbPassthrough
+                | FieldId::FwSrc(_)
+                | FieldId::FwDst(_)
+                | FieldId::FwPort(_)
+                | FieldId::FwNote(_)
         )
     {
         start_text_edit(ui, field);
@@ -4972,7 +5899,12 @@ fn draw_gauge(c: &mut Canvas, cx: i32, cy: i32, r: i32, frac: f32, label: &str, 
     for step in 0..=30 {
         let f = 0.85 + 0.15 * step as f32 / 30.0;
         let (x, y) = gauge_point(cx, cy, arc_r as f32, f);
-        c.disc(x, y, (r / 30).clamp(2, 3), if dimmed { 0x5a_3a_38 } else { RED });
+        c.disc(
+            x,
+            y,
+            (r / 30).clamp(2, 3),
+            if dimmed { 0x5a_3a_38 } else { RED },
+        );
     }
     // Ticks every 5%, major + numbers every 25% (numbers only
     // when the dial is big enough for them not to collide).
@@ -5694,13 +6626,7 @@ fn render_host(c: &mut Canvas, snap: &Snap, ui: &mut Ui, r: Rect, mouse: (i32, i
             );
             c.text(x + pad + 32, ry, &row.label, MUTED, 1);
             let vx = x + pad + 330;
-            c.text(
-                vx,
-                ry,
-                &truncate_px(&row.detail, x + w - pad - vx),
-                TEXT,
-                1,
-            );
+            c.text(vx, ry, &truncate_px(&row.detail, x + w - pad - vx), TEXT, 1);
         }
     }
     // Buttons.
@@ -5825,12 +6751,27 @@ fn render_vms(c: &mut Canvas, snap: &Snap, ui: &mut Ui, r: Rect, mouse: (i32, i3
                 col_state + 6,
                 ry + row_h / 2,
                 4,
-                if s.running { GREEN } else { 0x8a_97_a3 },
+                if s.running {
+                    GREEN
+                } else if !s.def.migrated_to.is_empty() {
+                    RED
+                } else {
+                    0x8a_97_a3
+                },
             );
             c.text(
                 col_state + 18,
                 ry + 5,
-                if s.running { "稼働中" } else { "停止中" },
+                &truncate_px(
+                    &if s.running {
+                        "稼働中".to_string()
+                    } else if !s.def.migrated_to.is_empty() {
+                        format!("移行済み→{}", s.def.migrated_to)
+                    } else {
+                        "停止中".to_string()
+                    },
+                    104,
+                ),
                 fg,
                 1,
             );
@@ -5861,23 +6802,32 @@ fn render_vms(c: &mut Canvas, snap: &Snap, ui: &mut Ui, r: Rect, mouse: (i32, i3
     }
     // Power actions for the selected VM.
     let running = selected.map(|s| s.running).unwrap_or(false);
+    let migrated = selected
+        .map(|s| !s.def.migrated_to.is_empty())
+        .unwrap_or(false);
     let actions: [(String, Action, bool); 4] = [
         (
             if running {
                 "停止 (Enter)".into()
+            } else if migrated {
+                "移行済み（起動不可）".into()
             } else {
                 "起動 (Enter)".into()
             },
             Action::VmOp(VmOp::Toggle),
-            selected.is_some(),
+            selected.is_some() && (running || !migrated),
         ),
         ("リセット".into(), Action::VmOp(VmOp::Reset), running),
         ("強制停止".into(), Action::VmOp(VmOp::ForceStop), running),
-        (
-            "一時停止/再開".into(),
-            Action::VmOp(VmOp::PauseResume),
-            running,
-        ),
+        if migrated && !running {
+            ("移行済みマーク解除".into(), Action::AskClearMigrated, true)
+        } else {
+            (
+                "一時停止/再開".into(),
+                Action::VmOp(VmOp::PauseResume),
+                running,
+            )
+        },
     ];
     let bw = (w - pad * 2 - 30) / 4;
     for (i, (label, action, enabled)) in actions.iter().enumerate() {
@@ -5947,17 +6897,52 @@ fn render_console(
         })
         .unwrap_or_default();
     c.text_right(x + w - pad, y + 12, &vnc, MUTED, 1);
+    let note = status
+        .map(|s| {
+            if !s.def.migrated_to.is_empty() {
+                format!(
+                    "{} へ移行済みです。このホストでは起動できません（解除はVM一覧/VM設定）。",
+                    s.def.migrated_to
+                )
+            } else if s.def.spice_enabled {
+                "SPICE有効: Web GUI/外部クライアント向けです。本体GUIはVNC表示のままです（SPICE描画基盤なし）。"
+                    .to_string()
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    let screen_top = if note.is_empty() { 44 } else { 66 };
+    if !note.is_empty() {
+        let migrated = status
+            .map(|s| !s.def.migrated_to.is_empty())
+            .unwrap_or(false);
+        c.text(
+            x + pad,
+            y + 36,
+            &truncate_px(&note, w - pad * 2),
+            if migrated { RED_LIGHT } else { MUTED },
+            1,
+        );
+    }
     // Screen area.
-    let screen = (x + pad, y + 44, w - pad * 2, h - 44 - 108);
+    let screen = (x + pad, y + screen_top, w - pad * 2, h - screen_top - 108);
     c.fill(screen.0, screen.1, screen.2, screen.3, 0x10_14_18);
     c.border(screen.0, screen.1, screen.2, screen.3, PANEL_EDGE);
     let vnc_enabled = status.map(|s| s.def.vnc_enabled).unwrap_or(false);
     if !running {
         ui.console_guest_rect = None;
+        let migrated = status
+            .map(|s| !s.def.migrated_to.is_empty())
+            .unwrap_or(false);
         c.text(
             screen.0 + 20,
             screen.1 + 20,
-            "VMは停止しています。",
+            if migrated {
+                "VMは移行済みです（このホストでは起動できません）。"
+            } else {
+                "VMは停止しています。"
+            },
             WHITE,
             1,
         );
@@ -5967,10 +6952,10 @@ fn render_console(
             br,
             "起動",
             seen && inside(mouse.0, mouse.1, br),
-            true,
+            !migrated,
             true,
         );
-        ui.btn(br, Action::VmOp(VmOp::Toggle), true);
+        ui.btn(br, Action::VmOp(VmOp::Toggle), !migrated);
     } else if vnc_enabled
         && ui
             .live
@@ -6304,6 +7289,624 @@ fn section_title(c: &mut Canvas, x: i32, y: i32, w: i32, title: &str) {
     c.text_bold(x + 14, y + 4, title, TEXT, 1);
 }
 
+// ------------------------------------------- v0.13.0 pools / peers ----
+
+/// Persist a host-settings mutation through the declarative
+/// config (clone-mutate-save-swap in vm, then adopt into the
+/// settings cache). The closure runs under the config write
+/// lock, so duplicate checks inside it are atomic. Secrets are
+/// never logged here.
+fn update_host_gui<F>(mutate: F) -> Result<(), String>
+where
+    F: FnOnce(&mut crate::settings::Settings) -> Result<(), String>,
+{
+    crate::vm::set_config_source("gui");
+    let cfg = crate::vm::save_config_mutated(|cfg| mutate(&mut cfg.host))?;
+    crate::settings::adopt(cfg.host.clone());
+    Ok(())
+}
+
+/// Run one long v0.13.0 operation (pool format/add/remount,
+/// peer check, replication) on a worker thread. The GUI stays
+/// responsive; the result lands in v013_result and the log.
+/// Callers must keep secrets out of the returned message.
+fn spawn_v013<F>(ui: &mut Ui, label: &str, work: F)
+where
+    F: FnOnce() -> String + Send + 'static,
+{
+    if ui.v013_busy {
+        ui.set_message("別のプール/ピア操作が実行中です（完了を待ってください）");
+        return;
+    }
+    ui.v013_busy = true;
+    ui.v013_result = format!("実行中: {label}…（完了するとここに結果が出ます）");
+    ui.set_message(format!("{label}を実行しています…"));
+    let tx = ui.v013_tx.clone();
+    std::thread::spawn(move || {
+        crate::vm::set_config_source("gui");
+        let msg = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(msg) => msg,
+            Err(_) => "内部エラーが発生しました（ログを確認してください）".to_string(),
+        };
+        crate::state::log_line(format!("[gui] {msg}"));
+        let _ = tx.send(V013Msg::Done(msg));
+    });
+}
+
+/// Refresh pool statuses + candidate disks on a worker
+/// (pool_status can block on `btrfs device stats`).
+fn refresh_pool_cache(ui: &mut Ui, force: bool) {
+    if ui.pool_loading {
+        return;
+    }
+    let stale = ui
+        .pool_cache
+        .as_ref()
+        .map(|c| c.at.elapsed() >= Duration::from_secs(30))
+        .unwrap_or(true);
+    if !force && !stale {
+        return;
+    }
+    ui.pool_loading = true;
+    let tx = ui.v013_tx.clone();
+    std::thread::spawn(move || {
+        let collected = std::panic::catch_unwind(|| {
+            let data_dir = crate::vm::data_dir();
+            let mut statuses = vec![crate::pool::pool_status(&data_dir, None)];
+            for def in crate::settings::get().pools {
+                statuses.push(crate::pool::pool_status(&data_dir, Some(&def)));
+            }
+            (statuses, crate::pool::candidate_disks())
+        });
+        let (statuses, candidates) = collected.unwrap_or_default();
+        let _ = tx.send(V013Msg::Pools(statuses, candidates));
+    });
+}
+
+fn form_value<'a>(ui: &'a Ui, field: FormField) -> &'a str {
+    match field {
+        FormField::PoolId => &ui.pool_form_id,
+        FormField::PoolName => &ui.pool_form_name,
+        FormField::PoolConfirm => &ui.pool_form_confirm,
+        FormField::PeerId => &ui.peer_form_id,
+        FormField::PeerName => &ui.peer_form_name,
+        FormField::PeerAddress => &ui.peer_form_address,
+        FormField::PeerToken => &ui.peer_form_token,
+    }
+}
+
+fn form_value_mut(ui: &mut Ui, field: FormField) -> &mut String {
+    match field {
+        FormField::PoolId => &mut ui.pool_form_id,
+        FormField::PoolName => &mut ui.pool_form_name,
+        FormField::PoolConfirm => &mut ui.pool_form_confirm,
+        FormField::PeerId => &mut ui.peer_form_id,
+        FormField::PeerName => &mut ui.peer_form_name,
+        FormField::PeerAddress => &mut ui.peer_form_address,
+        FormField::PeerToken => &mut ui.peer_form_token,
+    }
+}
+
+/// Keyboard handling while a pool/peer form field has focus.
+/// Typing mutates the Ui form value directly; Enter/Esc release
+/// focus, Tab moves to the next field of the same form.
+fn form_key(ui: &mut Ui, code: u16) {
+    let Some(field) = ui.form_edit else { return };
+    match code {
+        KEY_ESC | KEY_ENTER => ui.form_edit = None,
+        KEY_TAB => ui.form_edit = Some(field.next()),
+        KEY_BACKSPACE | KEY_DELETE => {
+            form_value_mut(ui, field).pop();
+        }
+        _ => {
+            if let Some(ch) = key_char(code, ui.shift, ui.caps) {
+                let value = form_value_mut(ui, field);
+                if value.chars().count() < field.max_chars() {
+                    value.push(ch);
+                }
+            }
+        }
+    }
+}
+
+/// One labelled text field (label above the box). `r` is the
+/// whole field rect including the label line.
+fn draw_form_field(
+    c: &mut Canvas,
+    ui: &mut Ui,
+    r: Rect,
+    label: &str,
+    field: FormField,
+    placeholder: &str,
+    mouse: (i32, i32),
+    seen: bool,
+) {
+    c.text(r.0, r.1, label, MUTED, 1);
+    let box_r = (r.0, r.1 + 20, r.2, (r.3 - 20).max(26));
+    let focused = ui.form_edit == Some(field);
+    c.fill(box_r.0, box_r.1, box_r.2, box_r.3, FACE_LIGHT);
+    c.border(
+        box_r.0,
+        box_r.1,
+        box_r.2,
+        box_r.3,
+        if focused { ACCENT } else { PANEL_EDGE },
+    );
+    let value = form_value(ui, field).to_string();
+    let ty = box_r.1 + (box_r.3 - 20) / 2;
+    if value.is_empty() {
+        c.text(
+            box_r.0 + 8,
+            ty,
+            &truncate_px(placeholder, box_r.2 - 16),
+            MUTED,
+            1,
+        );
+    } else {
+        let shown = if field.masked() {
+            // Never render the peer token, even while typing.
+            "*".repeat(value.chars().count().min(40))
+        } else {
+            truncate_tail_px(&value, box_r.2 - 24)
+        };
+        let tw = c.text(box_r.0 + 8, ty, &shown, TEXT, 1);
+        if focused {
+            c.fill(box_r.0 + 10 + tw, ty + 18, 10, 3, ACCENT);
+        }
+    }
+    let _ = seen;
+    let _ = mouse;
+    ui.btn(box_r, Action::FormFocus(field), true);
+}
+
+fn v013_result_lines(c: &mut Canvas, ui: &Ui, x: i32, y: i32, w: i32, max_lines: usize) {
+    if ui.v013_result.is_empty() {
+        return;
+    }
+    let color = if ui.v013_busy { ACCENT } else { TEXT };
+    for (i, line) in wrap_px(&ui.v013_result, w, max_lines).iter().enumerate() {
+        c.text(x, y + i as i32 * 22, line, color, 1);
+    }
+}
+
+fn pool_kind_label(kind: &str) -> &'static str {
+    if kind == "mirror" {
+        "mirror（raid1ミラー）"
+    } else {
+        "single（冗長なし）"
+    }
+}
+
+fn scroll_buttons(
+    c: &mut Canvas,
+    ui: &mut Ui,
+    x: i32,
+    y: i32,
+    kind: u8,
+    mouse: (i32, i32),
+    seen: bool,
+) {
+    for (i, (glyph, delta)) in [("上", -1), ("下", 1)].into_iter().enumerate() {
+        let br = (x + i as i32 * 40, y, 36, 26);
+        draw_button(
+            c,
+            br,
+            glyph,
+            seen && inside(mouse.0, mouse.1, br),
+            true,
+            false,
+        );
+        ui.btn(br, Action::ListScroll(kind, delta), true);
+    }
+}
+
+/// Storage pools tab: pool list (default + btrfs pools),
+/// candidate disks, create (single/mirror) and add-device
+/// forms. Destructive work needs the typed `FORMAT <id>`
+/// confirmation plus the modal; pool.rs re-checks every disk
+/// (boot/mounted/swap/holders/labels) before formatting.
+fn render_storage_pools(
+    c: &mut Canvas,
+    snap: &Snap,
+    ui: &mut Ui,
+    r: Rect,
+    mouse: (i32, i32),
+    seen: bool,
+) {
+    let (x, y, w, h) = r;
+    let pad = 16;
+    let inner_w = w - pad * 2;
+    refresh_pool_cache(ui, false);
+    let mut cy = y + 4;
+    section_title(
+        c,
+        x + pad,
+        cy,
+        inner_w,
+        "ストレージプール一覧（既定＋追加プール）",
+    );
+    let statuses: Vec<crate::pool::PoolStatus> = ui
+        .pool_cache
+        .as_ref()
+        .map(|cache| cache.statuses.clone())
+        .unwrap_or_default();
+    if statuses.len() > 3 {
+        scroll_buttons(c, ui, x + w - pad - 80, cy + 1, 0, mouse, seen);
+    }
+    cy += 34;
+    let row_h = 40;
+    let visible = 3usize;
+    if statuses.is_empty() {
+        c.text(
+            x + pad + 12,
+            cy + 6,
+            if ui.pool_loading {
+                "プール状態を取得しています…"
+            } else {
+                "プール状態を取得できませんでした（「更新」で再取得）"
+            },
+            MUTED,
+            1,
+        );
+        cy += row_h;
+    } else {
+        ui.pool_scroll = ui.pool_scroll.min(statuses.len().saturating_sub(visible));
+        for status in statuses.iter().skip(ui.pool_scroll).take(visible) {
+            let is_sel = ui.pool_selected.as_deref() == Some(status.id.as_str());
+            if is_sel {
+                c.fill(x + pad, cy, inner_w, row_h, ACCENT);
+            }
+            c.fill(x + pad, cy + row_h - 1, inner_w, 1, PANEL_EDGE);
+            let fg = if is_sel { WHITE } else { TEXT };
+            let fg_muted = if is_sel { WHITE } else { MUTED };
+            let capacity = if status.mounted {
+                format!(
+                    "容量 {} / 空き {}",
+                    crate::pool::fmt_size(status.total_bytes),
+                    crate::pool::fmt_size(status.free_bytes)
+                )
+            } else {
+                "未マウント".to_string()
+            };
+            c.text_bold(
+                x + pad + 12,
+                cy + 2,
+                &truncate_px(
+                    &format!(
+                        "{}（{}）{} {}",
+                        status.name,
+                        status.id,
+                        pool_kind_label(&status.kind),
+                        capacity
+                    ),
+                    inner_w - 24,
+                ),
+                fg,
+                1,
+            );
+            let members = if status.members.is_empty() {
+                "メンバー: -".to_string()
+            } else {
+                format!(
+                    "メンバー: {}",
+                    status
+                        .members
+                        .iter()
+                        .map(|m| format!("/dev/{m}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            c.text(
+                x + pad + 12,
+                cy + 20,
+                &truncate_px(&format!("{} / {}", members, status.health), inner_w - 24),
+                fg_muted,
+                1,
+            );
+            ui.btn(
+                (x + pad, cy, inner_w, row_h),
+                Action::PoolSelect(status.id.clone()),
+                true,
+            );
+            cy += row_h;
+        }
+        if statuses.len() > visible {
+            c.text_right(
+                x + w - pad - 88,
+                cy - visible as i32 * row_h - 26,
+                &format!(
+                    "{}-{} / {} 件",
+                    ui.pool_scroll + 1,
+                    (ui.pool_scroll + visible).min(statuses.len()),
+                    statuses.len()
+                ),
+                MUTED,
+                1,
+            );
+        }
+    }
+    // List actions.
+    cy += 8;
+    let selected_pool = ui.pool_selected.clone();
+    let selected_is_extra = selected_pool
+        .as_deref()
+        .map(|id| id != crate::pool::DEFAULT_POOL_ID)
+        .unwrap_or(false);
+    let pool_vm_count = selected_pool
+        .as_deref()
+        .map(|id| snap.statuses.iter().filter(|s| s.def.pool == id).count())
+        .unwrap_or(0);
+    let buttons: [(&str, Action, bool); 2] = [
+        ("状態を更新", Action::PoolRefresh, !ui.pool_loading),
+        (
+            "選択プールを再マウント",
+            Action::PoolRemount,
+            selected_is_extra && !ui.v013_busy,
+        ),
+    ];
+    let bw = (inner_w * 46 / 100 - 10) / 2;
+    for (i, (label, action, enabled)) in buttons.iter().enumerate() {
+        let br = (x + pad + i as i32 * (bw + 10), cy, bw, 38);
+        draw_button(
+            c,
+            br,
+            label,
+            seen && inside(mouse.0, mouse.1, br),
+            *enabled,
+            false,
+        );
+        ui.btn(br, action.clone(), *enabled);
+    }
+    c.text(
+        x + pad + inner_w * 46 / 100 + 8,
+        cy + 8,
+        &truncate_px(
+            &match &selected_pool {
+                Some(id) => format!("選択中: {id}（配置VM {pool_vm_count} 台。配置変更はVM設定）"),
+                None => "プールを選択してください".to_string(),
+            },
+            inner_w * 54 / 100 - 16,
+        ),
+        MUTED,
+        1,
+    );
+    cy += 48;
+    // Create / add mode tabs.
+    for (i, label) in ["プール作成", "ディスク追加（容量追加/mirror化）"]
+        .iter()
+        .enumerate()
+    {
+        let br = (x + pad + i as i32 * (inner_w / 2), cy, inner_w / 2 - 6, 34);
+        draw_button(
+            c,
+            br,
+            label,
+            seen && inside(mouse.0, mouse.1, br),
+            true,
+            ui.pool_mode == i,
+        );
+        ui.btn(br, Action::PoolMode(i), true);
+    }
+    cy += 44;
+    let form_top = cy;
+    let result_y = y + h - 48;
+    // Candidate disks (left column).
+    let cand_w = inner_w * 50 / 100;
+    c.text_bold(
+        x + pad,
+        form_top,
+        if ui.pool_mode == 0 {
+            "候補ディスク（クリックで選択/解除）"
+        } else {
+            "追加するディスク（1台選択）"
+        },
+        TEXT,
+        1,
+    );
+    let candidates: Vec<crate::pool::PoolDiskInfo> = ui
+        .pool_cache
+        .as_ref()
+        .map(|cache| cache.candidates.clone())
+        .unwrap_or_default();
+    if candidates.len() > 4 {
+        scroll_buttons(c, ui, x + pad + cand_w - 80, form_top - 2, 1, mouse, seen);
+    }
+    let mut dy = form_top + 26;
+    let cand_visible = (((result_y - dy) / 42).max(1) as usize).min(5);
+    if candidates.is_empty() {
+        c.text(
+            x + pad + 12,
+            dy + 4,
+            if ui.pool_loading {
+                "ディスクを調べています…"
+            } else {
+                "ディスクが見つかりません"
+            },
+            MUTED,
+            1,
+        );
+    }
+    ui.cand_scroll = ui
+        .cand_scroll
+        .min(candidates.len().saturating_sub(cand_visible));
+    for disk in candidates.iter().skip(ui.cand_scroll).take(cand_visible) {
+        let checked = ui.pool_form_members.contains(&disk.name);
+        let eligible = disk.eligible();
+        if checked {
+            c.fill(x + pad, dy, cand_w, 40, 0xd9_e8_d0);
+        }
+        c.fill(x + pad, dy + 39, cand_w, 1, PANEL_EDGE);
+        c.text(
+            x + pad + 8,
+            dy + 1,
+            &truncate_px(
+                &format!(
+                    "{} /dev/{} {} {}{}",
+                    if checked { "[x]" } else { "[ ]" },
+                    disk.name,
+                    disk.size_label(),
+                    disk.model,
+                    if disk.is_boot { "（起動）" } else { "" }
+                ),
+                cand_w - 16,
+            ),
+            if eligible { TEXT } else { MUTED },
+            1,
+        );
+        c.text(
+            x + pad + 8,
+            dy + 19,
+            &truncate_px(
+                &match &disk.blocked {
+                    Some(reason) => format!("使用不可: {reason}"),
+                    None => {
+                        if disk.serial.is_empty() {
+                            "選択可（初期化で全データ消去）".to_string()
+                        } else {
+                            format!("選択可（初期化で全消去）S/N {}", disk.serial)
+                        }
+                    }
+                },
+                cand_w - 16,
+            ),
+            if eligible { MUTED } else { RED_LIGHT },
+            1,
+        );
+        ui.btn(
+            (x + pad, dy, cand_w, 40),
+            Action::PoolToggleDisk(disk.name.clone()),
+            eligible && !ui.v013_busy,
+        );
+        dy += 42;
+    }
+    // Form (right column).
+    let fx = x + pad + cand_w + 16;
+    let fw = inner_w - cand_w - 16;
+    let mut fy = form_top;
+    if ui.pool_mode == 0 {
+        draw_form_field(
+            c,
+            ui,
+            (fx, fy, fw, 52),
+            "プールID（小文字英数と-、24文字以内）",
+            FormField::PoolId,
+            "例 fast / mirror1",
+            mouse,
+            seen,
+        );
+        fy += 52;
+        draw_form_field(
+            c,
+            ui,
+            (fx, fy, fw, 52),
+            "プール名（空欄でIDと同じ）",
+            FormField::PoolName,
+            "例 高速プール",
+            mouse,
+            seen,
+        );
+        fy += 52;
+        let kind_label = format!(
+            "種別: {}（クリックで切替）",
+            pool_kind_label(&ui.pool_form_kind)
+        );
+        let br = (fx, fy, fw, 38);
+        draw_button(
+            c,
+            br,
+            &kind_label,
+            seen && inside(mouse.0, mouse.1, br),
+            !ui.v013_busy,
+            false,
+        );
+        ui.btn(br, Action::PoolKindCycle, !ui.v013_busy);
+        fy += 42;
+    } else {
+        let target = selected_pool
+            .as_deref()
+            .and_then(|id| {
+                crate::settings::get()
+                    .pools
+                    .into_iter()
+                    .find(|p| p.id == id)
+            })
+            .map(|p| {
+                format!(
+                    "{}（{} / {}）メンバー {}",
+                    p.name,
+                    p.id,
+                    pool_kind_label(&p.kind),
+                    p.members.join(", ")
+                )
+            })
+            .unwrap_or_else(|| "（上の一覧で追加先プールを選択）".to_string());
+        c.text_bold(fx, fy, "追加先プール", TEXT, 1);
+        for (i, line) in wrap_px(&target, fw, 2).iter().enumerate() {
+            c.text(fx, fy + 24 + i as i32 * 22, line, MUTED, 1);
+        }
+        fy += 76;
+        c.text(
+            fx,
+            fy,
+            &truncate_px("mirrorはraid1へbalance変換、singleは容量追加のみです。", fw),
+            MUTED,
+            1,
+        );
+        fy += 30;
+    }
+    let confirm_hint = if ui.pool_mode == 0 {
+        if ui.pool_form_id.trim().is_empty() {
+            "FORMAT <プールID>".to_string()
+        } else {
+            format!("FORMAT {}", ui.pool_form_id.trim())
+        }
+    } else {
+        match &selected_pool {
+            Some(id) => format!("FORMAT {id}"),
+            None => "FORMAT <プールID>".to_string(),
+        }
+    };
+    draw_form_field(
+        c,
+        ui,
+        (fx, fy, fw, 52),
+        "確認文字列（対象ディスクは全消去）",
+        FormField::PoolConfirm,
+        &confirm_hint,
+        mouse,
+        seen,
+    );
+    fy += 56;
+    let exec_label = if ui.pool_mode == 0 {
+        format!(
+            "プールを作成（選択 {} 台を初期化）",
+            ui.pool_form_members.len()
+        )
+    } else {
+        "ディスクを追加（初期化）".to_string()
+    };
+    let br = (fx, fy, fw, 42);
+    draw_button(
+        c,
+        br,
+        &exec_label,
+        seen && inside(mouse.0, mouse.1, br),
+        !ui.v013_busy,
+        true,
+    );
+    ui.btn(
+        br,
+        if ui.pool_mode == 0 {
+            Action::AskPoolCreate
+        } else {
+            Action::AskPoolAdd
+        },
+        !ui.v013_busy,
+    );
+    v013_result_lines(c, ui, x + pad, result_y, inner_w, 2);
+}
+
 fn render_storage(
     c: &mut Canvas,
     snap: &Snap,
@@ -6315,7 +7918,23 @@ fn render_storage(
     let (x, y, w, h) = r;
     let pad = 16;
     let inner_w = w - pad * 2;
-    let mut cy = y + 14;
+    for (i, label) in ["概要", "プール"].iter().enumerate() {
+        let br = (x + pad + i as i32 * 150, y + 10, 140, 36);
+        draw_button(
+            c,
+            br,
+            label,
+            seen && inside(mouse.0, mouse.1, br),
+            true,
+            ui.storage_tab == i,
+        );
+        ui.btn(br, Action::StorageTab(i), true);
+    }
+    if ui.storage_tab == 1 {
+        render_storage_pools(c, snap, ui, (x, y + 54, w, h - 54), mouse, seen);
+        return;
+    }
+    let mut cy = y + 58;
     section_title(c, x + pad, cy, inner_w, "データ領域");
     cy += 38;
     let used = snap
@@ -6460,7 +8079,6 @@ fn render_storage(
     }
 }
 
-
 fn fmt_unix_jst_gui(unix: i64) -> String {
     if unix <= 0 {
         return "-".into();
@@ -6468,7 +8086,25 @@ fn fmt_unix_jst_gui(unix: i64) -> String {
     crate::state::fmt_jst(unix)
 }
 
-fn render_backup(
+fn migration_phase_label(phase: &str) -> &'static str {
+    match phase {
+        "checking" => "確認中",
+        "preparing" => "相手側を準備中",
+        "migrating" => "転送中",
+        "finishing" => "完了処理中",
+        "done" => "完了",
+        "failed" => "失敗",
+        "cancelled" => "中止",
+        _ => "不明",
+    }
+}
+
+/// Peers / live migration / replication tab (Backup/運用).
+/// Sub-tab 0 registers peers and checks connections; sub-tab 1
+/// migrates or replicates the selected VM to the selected peer
+/// and manages periodic replication. The peer token is masked
+/// on screen and never logged.
+fn render_ops_peers(
     c: &mut Canvas,
     snap: &Snap,
     ui: &mut Ui,
@@ -6479,11 +8115,420 @@ fn render_backup(
     let (x, y, w, h) = r;
     let pad = 16;
     let inner_w = w - pad * 2;
+    let mut cy = y + 58;
+    for (i, label) in ["ピア登録/接続確認", "移行/レプリケーション"]
+        .iter()
+        .enumerate()
+    {
+        let br = (x + pad + i as i32 * (inner_w / 2), cy, inner_w / 2 - 6, 34);
+        draw_button(
+            c,
+            br,
+            label,
+            seen && inside(mouse.0, mouse.1, br),
+            true,
+            ui.peer_subtab == i,
+        );
+        ui.btn(br, Action::PeerSubTab(i), true);
+    }
+    cy += 46;
+    let settings = crate::settings::get();
+    let result_y = y + h - 52;
+    if ui.peer_subtab == 0 {
+        section_title(c, x + pad, cy, inner_w, "ピアホスト一覧");
+        if settings.peers.len() > 3 {
+            scroll_buttons(c, ui, x + w - pad - 80, cy + 1, 2, mouse, seen);
+        }
+        cy += 36;
+        if settings.peers.is_empty() {
+            c.text(
+                x + pad + 12,
+                cy + 4,
+                "ピアが未登録です。下のフォームから登録してください（相手の読み書きAPIトークンが必要）。",
+                MUTED,
+                1,
+            );
+            cy += 36;
+        }
+        ui.peer_scroll = ui.peer_scroll.min(settings.peers.len().saturating_sub(3));
+        for peer in settings.peers.iter().skip(ui.peer_scroll).take(3) {
+            let is_sel = ui.peer_selected.as_deref() == Some(peer.id.as_str());
+            if is_sel {
+                c.fill(x + pad, cy, inner_w, 40, ACCENT);
+            }
+            c.fill(x + pad, cy + 39, inner_w, 1, PANEL_EDGE);
+            let fg = if is_sel { WHITE } else { TEXT };
+            let fg_muted = if is_sel { WHITE } else { MUTED };
+            c.text_bold(
+                x + pad + 12,
+                cy + 2,
+                &truncate_px(
+                    &format!("{}（{}）{}", peer.name, peer.id, peer.address),
+                    inner_w - 24,
+                ),
+                fg,
+                1,
+            );
+            let fingerprint = crate::migrate::peer_cert_fingerprint(&peer.id)
+                .map(|fp| format!("証明書 {}", truncate_px(&fp, 360)))
+                .unwrap_or_else(|| "証明書 未記録（初回接続で記録）".to_string());
+            c.text(
+                x + pad + 12,
+                cy + 20,
+                &truncate_px(
+                    &format!(
+                        "トークン{} / {}",
+                        if peer.token.is_empty() {
+                            "未設定（フォームで再入力）"
+                        } else {
+                            "設定済み"
+                        },
+                        fingerprint
+                    ),
+                    inner_w - 24,
+                ),
+                fg_muted,
+                1,
+            );
+            ui.btn(
+                (x + pad, cy, inner_w, 40),
+                Action::PeerSelect(peer.id.clone()),
+                true,
+            );
+            cy += 40;
+        }
+        cy += 8;
+        let has_peer = ui.peer_selected.is_some();
+        let buttons: [(&str, Action, bool); 2] = [
+            ("接続確認", Action::PeerCheck, has_peer && !ui.v013_busy),
+            ("選択ピアを削除", Action::AskDeletePeer, has_peer),
+        ];
+        let bw = (inner_w - 10) / 2;
+        for (i, (label, action, enabled)) in buttons.iter().enumerate() {
+            let br = (x + pad + i as i32 * (bw + 10), cy, bw, 40);
+            draw_button(
+                c,
+                br,
+                label,
+                seen && inside(mouse.0, mouse.1, br),
+                *enabled,
+                i == 0,
+            );
+            ui.btn(br, action.clone(), *enabled);
+        }
+        cy += 48;
+        section_title(
+            c,
+            x + pad,
+            cy,
+            inner_w,
+            "ピア登録/更新（同じIDは更新。トークンは表示・記録しません）",
+        );
+        cy += 34;
+        let col_w = (inner_w - 16) / 2;
+        draw_form_field(
+            c,
+            ui,
+            (x + pad, cy, col_w, 52),
+            "ピアID（小文字英数・-・_）",
+            FormField::PeerId,
+            "例 host2",
+            mouse,
+            seen,
+        );
+        draw_form_field(
+            c,
+            ui,
+            (x + pad + col_w + 16, cy, col_w, 52),
+            "ピア名",
+            FormField::PeerName,
+            "例 R320-2",
+            mouse,
+            seen,
+        );
+        cy += 54;
+        draw_form_field(
+            c,
+            ui,
+            (x + pad, cy, col_w, 52),
+            "アドレス（IP/ホスト名[:ポート]、HTTPS）",
+            FormField::PeerAddress,
+            "例 192.168.1.20:8443",
+            mouse,
+            seen,
+        );
+        draw_form_field(
+            c,
+            ui,
+            (x + pad + col_w + 16, cy, col_w, 52),
+            "相手の読み書きAPIトークン",
+            FormField::PeerToken,
+            "yado_…（相手のAPIトークン画面で発行）",
+            mouse,
+            seen,
+        );
+        cy += 58;
+        let br = (x + pad, cy, inner_w, 42);
+        draw_button(
+            c,
+            br,
+            "ピアを登録/更新",
+            seen && inside(mouse.0, mouse.1, br),
+            !ui.v013_busy,
+            true,
+        );
+        ui.btn(br, Action::PeerRegister, !ui.v013_busy);
+    } else {
+        // Target VM / peer selectors.
+        section_title(c, x + pad, cy, inner_w, "対象VM / ピア");
+        cy += 38;
+        let vm_label = ui
+            .selected
+            .and_then(|id| snap.status_of(id))
+            .map(|s| {
+                format!(
+                    "VM {} {}{}",
+                    s.def.id,
+                    s.def.name,
+                    if !s.def.migrated_to.is_empty() {
+                        format!("（{} へ移行済み）", s.def.migrated_to)
+                    } else if s.running {
+                        "（稼働中）".to_string()
+                    } else {
+                        "（停止中）".to_string()
+                    }
+                )
+            })
+            .unwrap_or_else(|| "VM未選択".to_string());
+        let peer_label = ui
+            .peer_selected
+            .as_deref()
+            .and_then(|id| settings.peers.iter().find(|p| p.id == id))
+            .map(|p| format!("{}（{}）{}", p.name, p.id, p.address))
+            .unwrap_or_else(|| "ピア未選択（左のタブで登録/選択）".to_string());
+        for (i, (label, action)) in [
+            (
+                format!("対象VM: {vm_label}（クリックで次へ）"),
+                Action::PeerVmCycle(1),
+            ),
+            (
+                format!("対象ピア: {peer_label}（クリックで次へ）"),
+                Action::PeerCycle(1),
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let br = (x + pad, cy + i as i32 * 44, inner_w, 38);
+            draw_button(
+                c,
+                br,
+                label,
+                seen && inside(mouse.0, mouse.1, br),
+                true,
+                false,
+            );
+            ui.btn(br, action.clone(), true);
+        }
+        cy += 96;
+        // Migration job status (cheap mutex read per frame).
+        section_title(c, x + pad, cy, inner_w, "ライブマイグレーション");
+        cy += 36;
+        let job = crate::migrate::job_status();
+        match &job {
+            None => {
+                c.text(
+                    x + pad + 12,
+                    cy + 2,
+                    "移行ジョブはありません。稼働中VMをディスク込みで相手へ移します（失敗時は元VMが継続）。",
+                    MUTED,
+                    1,
+                );
+                cy += 30;
+            }
+            Some(job) => {
+                c.text_bold(
+                    x + pad + 12,
+                    cy,
+                    &truncate_px(
+                        &format!(
+                            "VM {} → {}: {} {}%",
+                            job.vm_id,
+                            job.peer_id,
+                            migration_phase_label(&job.phase),
+                            job.percent
+                        ),
+                        inner_w - 24,
+                    ),
+                    TEXT,
+                    1,
+                );
+                c.bar(
+                    x + pad + 12,
+                    cy + 24,
+                    inner_w - 24,
+                    job.percent as f32 / 100.0,
+                );
+                cy += 38;
+                for line in wrap_px(&job.message, inner_w - 24, 2) {
+                    c.text(x + pad + 12, cy, &line, MUTED, 1);
+                    cy += 22;
+                }
+                if cy < y + 330 {
+                    cy = y + 330;
+                }
+            }
+        }
+        let job_active = job.as_ref().map(|j| j.is_active()).unwrap_or(false);
+        let has_target = ui.selected.is_some() && ui.peer_selected.is_some();
+        let buttons: [(&str, Action, bool); 3] = [
+            (
+                "ライブマイグレーション開始",
+                Action::AskStartMigration,
+                has_target && !job_active,
+            ),
+            ("移行をキャンセル", Action::MigrationCancel, job_active),
+            (
+                "レプリケーション今すぐ実行",
+                Action::ReplicaNow,
+                has_target && !ui.v013_busy && !crate::migrate::replica_running(),
+            ),
+        ];
+        let bw = (inner_w - 20) / 3;
+        for (i, (label, action, enabled)) in buttons.iter().enumerate() {
+            let br = (x + pad + i as i32 * (bw + 10), cy, bw, 42);
+            draw_button(
+                c,
+                br,
+                label,
+                seen && inside(mouse.0, mouse.1, br),
+                *enabled,
+                i == 0,
+            );
+            ui.btn(br, action.clone(), *enabled);
+        }
+        cy += 54;
+        // Periodic replication.
+        section_title(
+            c,
+            x + pad,
+            cy,
+            inner_w,
+            "定期レプリケーション（相手では停止状態の複製）",
+        );
+        if settings.replicas.len() > 3 {
+            scroll_buttons(c, ui, x + w - pad - 80, cy + 1, 3, mouse, seen);
+        }
+        cy += 36;
+        let buttons: [(String, Action, bool); 3] = [
+            (
+                format!(
+                    "間隔: {}時間ごと（クリックで切替）",
+                    ui.replica_interval_hours
+                ),
+                Action::ReplicaIntervalCycle,
+                true,
+            ),
+            (
+                "対象VM/ピアで追加/更新".into(),
+                Action::ReplicaAdd,
+                has_target,
+            ),
+            (
+                "選択した定期複製を削除".into(),
+                Action::ReplicaDelete,
+                ui.replica_selected.is_some(),
+            ),
+        ];
+        for (i, (label, action, enabled)) in buttons.iter().enumerate() {
+            let br = (x + pad + i as i32 * (bw + 10), cy, bw, 40);
+            draw_button(
+                c,
+                br,
+                label,
+                seen && inside(mouse.0, mouse.1, br),
+                *enabled,
+                false,
+            );
+            ui.btn(br, action.clone(), *enabled);
+        }
+        cy += 50;
+        if settings.replicas.is_empty() {
+            c.text(x + pad + 12, cy + 2, "定期複製はありません。", MUTED, 1);
+        }
+        ui.replica_scroll = ui
+            .replica_scroll
+            .min(settings.replicas.len().saturating_sub(3));
+        for replica in settings.replicas.iter().skip(ui.replica_scroll).take(3) {
+            if cy > result_y - 34 {
+                break;
+            }
+            let is_sel =
+                ui.replica_selected.as_ref() == Some(&(replica.vm_id, replica.peer_id.clone()));
+            if is_sel {
+                c.fill(x + pad, cy, inner_w, 32, ACCENT);
+            }
+            c.fill(x + pad, cy + 31, inner_w, 1, PANEL_EDGE);
+            let fg = if is_sel { WHITE } else { TEXT };
+            let state = if !replica.last_error.is_empty() {
+                format!("エラー: {}", replica.last_error)
+            } else if replica.last_ok > 0 {
+                format!("最終成功 {}", fmt_unix_jst_gui(replica.last_ok))
+            } else {
+                "未実行".to_string()
+            };
+            c.text(
+                x + pad + 12,
+                cy + 5,
+                &truncate_px(
+                    &format!(
+                        "VM {} → {} / {}時間ごと / {}",
+                        replica.vm_id, replica.peer_id, replica.interval_hours, state
+                    ),
+                    inner_w - 24,
+                ),
+                fg,
+                1,
+            );
+            ui.btn(
+                (x + pad, cy, inner_w, 32),
+                Action::ReplicaSelect(replica.vm_id, replica.peer_id.clone()),
+                true,
+            );
+            cy += 32;
+        }
+        if crate::migrate::replica_running() {
+            c.text(
+                x + pad + 12,
+                cy + 4,
+                "レプリケーション実行中です…",
+                ACCENT,
+                1,
+            );
+        }
+    }
+    v013_result_lines(c, ui, x + pad, result_y, inner_w, 2);
+}
+
+fn render_backup(c: &mut Canvas, snap: &Snap, ui: &mut Ui, r: Rect, mouse: (i32, i32), seen: bool) {
+    let (x, y, w, h) = r;
+    let pad = 16;
+    let inner_w = w - pad * 2;
     // Tabs.
-    let tabs = ["バックアップ", "設定履歴", "APIトークン", "ヘルス", "アカウント"];
-    let tw = (inner_w - 40) / 5;
+    let tabs = [
+        "バック",
+        "設定履歴",
+        "トークン",
+        "ヘルス",
+        "アカウント",
+        "初期設定",
+        "外部・通知",
+        "履歴グラフ",
+        "ピア/移行",
+    ];
+    let tw = (inner_w - 32) / 9;
     for (i, label) in tabs.iter().enumerate() {
-        let br = (x + pad + i as i32 * (tw + 10), y + 10, tw, 36);
+        let br = (x + pad + i as i32 * (tw + 4), y + 10, tw, 36);
         draw_button(
             c,
             br,
@@ -6496,7 +8541,14 @@ fn render_backup(
     }
     let mut cy = y + 58;
     let actions_y = y + h - 104;
+    if ui.ops_tab >= 5 {
+        refresh_ops2_cache(ui);
+    }
     match ui.ops_tab {
+        8 => render_ops_peers(c, snap, ui, r, mouse, seen),
+        5 => render_ops_setup(c, snap, ui, r, mouse, seen),
+        6 => render_ops_ext_notify(c, snap, ui, r, mouse, seen),
+        7 => render_ops_history(c, snap, ui, r, mouse, seen),
         1 => {
             c.text(
                 x + pad,
@@ -6554,7 +8606,14 @@ fn render_backup(
             let bw = (inner_w - 10) / 2;
             for (i, (label, action, enabled)) in buttons.iter().enumerate() {
                 let br = (x + pad + i as i32 * (bw + 10), actions_y + 48, bw, 40);
-                draw_button(c, br, label, seen && inside(mouse.0, mouse.1, br), *enabled, i == 0);
+                draw_button(
+                    c,
+                    br,
+                    label,
+                    seen && inside(mouse.0, mouse.1, br),
+                    *enabled,
+                    i == 0,
+                );
                 ui.btn(br, action.clone(), *enabled);
             }
         }
@@ -6600,7 +8659,11 @@ fn render_backup(
                         &format!(
                             "{}（{}）  作成 {}  最終使用 {}",
                             t.name,
-                            if t.scope == "rw" { "読み書き" } else { "読み取り専用" },
+                            if t.scope == "rw" {
+                                "読み書き"
+                            } else {
+                                "読み取り専用"
+                            },
                             fmt_unix_jst_gui(t.created),
                             fmt_unix_jst_gui(t.last_used)
                         ),
@@ -6619,12 +8682,23 @@ fn render_backup(
             let buttons: [(&str, Action, bool); 3] = [
                 ("読み取りトークン作成", Action::TokenCreateRead, true),
                 ("読み書きトークン作成", Action::TokenCreateRw, true),
-                ("選択を失効", Action::AskRevokeToken, ui.token_selected.is_some()),
+                (
+                    "選択を失効",
+                    Action::AskRevokeToken,
+                    ui.token_selected.is_some(),
+                ),
             ];
             let bw = (inner_w - 20) / 3;
             for (i, (label, action, enabled)) in buttons.iter().enumerate() {
                 let br = (x + pad + i as i32 * (bw + 10), actions_y + 48, bw, 40);
-                draw_button(c, br, label, seen && inside(mouse.0, mouse.1, br), *enabled, i == 0);
+                draw_button(
+                    c,
+                    br,
+                    label,
+                    seen && inside(mouse.0, mouse.1, br),
+                    *enabled,
+                    i == 0,
+                );
                 ui.btn(br, action.clone(), *enabled);
             }
         }
@@ -6660,7 +8734,13 @@ fn render_backup(
                 cy += 28;
             }
             if health.temps.is_empty() {
-                c.text(x + pad + 12, cy, "温度センサー: なし（仮想環境では通常ありません）", MUTED, 1);
+                c.text(
+                    x + pad + 12,
+                    cy,
+                    "温度センサー: なし（仮想環境では通常ありません）",
+                    MUTED,
+                    1,
+                );
                 cy += 28;
             } else {
                 for (label, temp) in health.temps.iter().take(6) {
@@ -6697,7 +8777,9 @@ fn render_backup(
                             d.device,
                             d.model,
                             d.health,
-                            d.temp_c.map(|t| format!("{t}℃")).unwrap_or_else(|| "-".into()),
+                            d.temp_c
+                                .map(|t| format!("{t}℃"))
+                                .unwrap_or_else(|| "-".into()),
                             d.power_on_hours
                                 .map(|v| format!("{v}h"))
                                 .unwrap_or_else(|| "-".into()),
@@ -6736,7 +8818,13 @@ fn render_backup(
             }
             let accounts = crate::accounts::list();
             if accounts.is_empty() {
-                c.text(x + pad + 12, cy, "アカウントがありません（PINログイン中）。管理者を作成してください。", TEXT, 1);
+                c.text(
+                    x + pad + 12,
+                    cy,
+                    "アカウントがありません（PINログイン中）。管理者を作成してください。",
+                    TEXT,
+                    1,
+                );
                 cy += 30;
             }
             for a in accounts.iter().take(10) {
@@ -6757,7 +8845,11 @@ fn render_backup(
                             a.name,
                             a.role.label(),
                             if a.enabled { "有効" } else { "無効" },
-                            if a.vnc_password.is_empty() { "未設定" } else { "設定済み" }
+                            if a.vnc_password.is_empty() {
+                                "未設定"
+                            } else {
+                                "設定済み"
+                            }
                         ),
                         inner_w - 24,
                     ),
@@ -6781,7 +8873,14 @@ fn render_backup(
             let bw = (inner_w - 30) / 4;
             for (i, (label, action, enabled)) in buttons.iter().enumerate() {
                 let br = (x + pad + i as i32 * (bw + 10), actions_y, bw, 40);
-                draw_button(c, br, label, seen && inside(mouse.0, mouse.1, br), *enabled, i == 0);
+                draw_button(
+                    c,
+                    br,
+                    label,
+                    seen && inside(mouse.0, mouse.1, br),
+                    *enabled,
+                    i == 0,
+                );
                 ui.btn(br, action.clone(), *enabled);
             }
             let buttons2: [(&str, Action, bool); 3] = [
@@ -6792,7 +8891,14 @@ fn render_backup(
             let bw2 = (inner_w - 20) / 3;
             for (i, (label, action, enabled)) in buttons2.iter().enumerate() {
                 let br = (x + pad + i as i32 * (bw2 + 10), actions_y + 48, bw2, 40);
-                draw_button(c, br, label, seen && inside(mouse.0, mouse.1, br), *enabled, false);
+                draw_button(
+                    c,
+                    br,
+                    label,
+                    seen && inside(mouse.0, mouse.1, br),
+                    *enabled,
+                    false,
+                );
                 ui.btn(br, action.clone(), *enabled);
             }
             c.text(
@@ -6869,7 +8975,13 @@ fn render_backup(
                     1,
                 );
             } else {
-                c.text(x + pad, cy, "VM未選択（VM一覧で選択すると対象になります）", MUTED, 1);
+                c.text(
+                    x + pad,
+                    cy,
+                    "VM未選択（VM一覧で選択すると対象になります）",
+                    MUTED,
+                    1,
+                );
             }
             cy += 30;
             if backups.is_empty() {
@@ -6933,12 +9045,26 @@ fn render_backup(
             let bw = (inner_w - 30) / 4;
             for (i, (label, action, enabled)) in row1.iter().enumerate() {
                 let br = (x + pad + i as i32 * (bw + 10), actions_y, bw, 40);
-                draw_button(c, br, label, seen && inside(mouse.0, mouse.1, br), *enabled, i == 0);
+                draw_button(
+                    c,
+                    br,
+                    label,
+                    seen && inside(mouse.0, mouse.1, br),
+                    *enabled,
+                    i == 0,
+                );
                 ui.btn(br, action.clone(), *enabled);
             }
             for (i, (label, action, enabled)) in row2.iter().enumerate() {
                 let br = (x + pad + i as i32 * (bw + 10), actions_y + 48, bw, 40);
-                draw_button(c, br, label, seen && inside(mouse.0, mouse.1, br), *enabled, false);
+                draw_button(
+                    c,
+                    br,
+                    label,
+                    seen && inside(mouse.0, mouse.1, br),
+                    *enabled,
+                    false,
+                );
                 ui.btn(br, action.clone(), *enabled);
             }
             // CD swap + disk grow for the selected VM (third row,
@@ -6948,17 +9074,650 @@ fn render_backup(
                 let row0: [(&str, Action, bool); 3] = [
                     ("選択VM CD1を次へ交換", Action::CdCycle(0), has_vm),
                     ("選択VM CD2を次へ交換", Action::CdCycle(1), has_vm),
-                    ("選択VM ディスク1を+1GiB拡張", Action::DiskGrowSelected, has_vm),
+                    (
+                        "選択VM ディスク1を+1GiB拡張",
+                        Action::DiskGrowSelected,
+                        has_vm,
+                    ),
                 ];
                 let bw3 = (inner_w - 20) / 3;
                 for (i, (label, action, enabled)) in row0.iter().enumerate() {
                     let br = (x + pad + i as i32 * (bw3 + 10), row0_y, bw3, 40);
-                    draw_button(c, br, label, seen && inside(mouse.0, mouse.1, br), *enabled, false);
+                    draw_button(
+                        c,
+                        br,
+                        label,
+                        seen && inside(mouse.0, mouse.1, br),
+                        *enabled,
+                        false,
+                    );
                     ui.btn(br, action.clone(), *enabled);
                 }
             }
         }
     }
+}
+
+// ------------------------------------------- v0.12.0 operations tabs ----
+
+fn ops2_buttons(
+    c: &mut Canvas,
+    ui: &mut Ui,
+    x: i32,
+    inner_w: i32,
+    by: i32,
+    mouse: (i32, i32),
+    seen: bool,
+    buttons: &[(&str, Action, bool)],
+) {
+    let n = buttons.len() as i32;
+    let bw = (inner_w - (n - 1) * 10) / n;
+    for (i, (label, action, enabled)) in buttons.iter().enumerate() {
+        let br = (x + i as i32 * (bw + 10), by, bw, 40);
+        draw_button(
+            c,
+            br,
+            label,
+            seen && inside(mouse.0, mouse.1, br),
+            *enabled,
+            i == 0,
+        );
+        ui.btn(br, action.clone(), *enabled);
+    }
+}
+
+fn ops2_result(c: &mut Canvas, ui: &Ui, x: i32, y: i32, w: i32, max_lines: usize) {
+    if ui.ops2_busy {
+        c.text(
+            x,
+            y,
+            "処理中です…（完了するとここに結果が出ます）",
+            ACCENT,
+            1,
+        );
+        return;
+    }
+    if ui.ops2_result.is_empty() {
+        return;
+    }
+    for (i, line) in wrap_px(&ui.ops2_result, w, max_lines).iter().enumerate() {
+        c.text(x, y + i as i32 * 22, line, TEXT, 1);
+    }
+}
+
+/// Setup progress + missing items, KVM guide, diagnostic bundle,
+/// live-mode migration guidance (feature 1).
+fn render_ops_setup(
+    c: &mut Canvas,
+    _snap: &Snap,
+    ui: &mut Ui,
+    r: Rect,
+    mouse: (i32, i32),
+    seen: bool,
+) {
+    let (x, y, w, h) = r;
+    let pad = 16;
+    let inner_w = w - pad * 2;
+    let buttons_y = y + h - 56;
+    let limit = buttons_y - 50; // reserve result lines
+    let Some(cache) = &ui.ops2_cache else {
+        c.text(x + pad, y + 70, "読み込み中…", MUTED, 1);
+        return;
+    };
+    let setup = cache.setup.clone();
+    let live_mode = cache.live_mode;
+    let guide = cache.kvm_guide.clone();
+    let mut cy = y + 58;
+    c.text_bold(
+        x + pad,
+        cy,
+        &format!(
+            "セットアップ進捗 {}%（必須 {}/{}）{}",
+            setup.percent,
+            setup.required_done,
+            setup.required_total,
+            if setup.complete {
+                "・必須項目は完了"
+            } else {
+                ""
+            }
+        ),
+        TEXT,
+        1,
+    );
+    let bar_x = x + pad + (inner_w * 55 / 100).min(430);
+    c.bar(
+        bar_x,
+        cy + 5,
+        (x + pad + inner_w - bar_x).max(40),
+        setup.percent as f32 / 100.0,
+    );
+    cy += 28;
+    for step in &setup.steps {
+        if cy > limit - 24 {
+            break;
+        }
+        c.text(
+            x + pad + 4,
+            cy,
+            if step.done { "○" } else { "X" },
+            if step.done { GREEN } else { RED },
+            1,
+        );
+        let label = format!(
+            "{}（{}）",
+            step.label,
+            if step.required { "必須" } else { "任意" }
+        );
+        c.text(
+            x + pad + 28,
+            cy,
+            &truncate_px(&label, 330),
+            if step.done { MUTED } else { TEXT },
+            1,
+        );
+        c.text(
+            x + pad + 370,
+            cy,
+            &truncate_px(&step.detail, inner_w - 370),
+            MUTED,
+            1,
+        );
+        cy += 23;
+    }
+    // Missing required items: what to do next, in plain words.
+    let missing: Vec<&crate::ops2::SetupStep> = setup
+        .steps
+        .iter()
+        .filter(|s| s.required && !s.done)
+        .collect();
+    if !missing.is_empty() && cy < limit - 24 {
+        cy += 4;
+        c.text_bold(x + pad, cy, "不足項目の対処", TEXT, 1);
+        cy += 24;
+        for step in missing.iter().take(3) {
+            if cy > limit - 24 {
+                break;
+            }
+            c.text(
+                x + pad + 12,
+                cy,
+                &truncate_px(&format!("{}: {}", step.label, step.hint), inner_w - 12),
+                RED_LIGHT,
+                1,
+            );
+            cy += 23;
+        }
+    }
+    if cy < limit - 48 {
+        cy += 4;
+        c.text_bold(x + pad, cy, "KVMガイド", TEXT, 1);
+        cy += 24;
+        let mut shown = 0;
+        for line in &guide {
+            for wrapped in wrap_px(line, inner_w - 12, 2) {
+                if cy > limit - 24 || shown >= 4 {
+                    break;
+                }
+                c.text(x + pad + 12, cy, &wrapped, MUTED, 1);
+                cy += 22;
+                shown += 1;
+            }
+            if shown >= 4 {
+                break;
+            }
+        }
+    }
+    if cy < limit - 24 {
+        cy += 4;
+        let migrate_text = if live_mode {
+            "ライブ引っ越し: 現在ライブモード（RAMのみ・再起動で消えます）。インストーラーで「現在のデータを移行する」を有効にして内蔵ディスクへ入れると、設定・VM・証明書がそのまま引き継がれます。稼働中VMは先に停止してください。"
+        } else {
+            "ライブ引っ越し: 内蔵ディスクから起動中です。別のディスクへ移す場合は、バックアップを取得してからインストーラーで移行インストールしてください（対象ディスクは全消去されます）。"
+        };
+        for wrapped in wrap_px(migrate_text, inner_w, 2) {
+            if cy > limit - 20 {
+                break;
+            }
+            c.text(x + pad, cy, &wrapped, TEXT, 1);
+            cy += 22;
+        }
+    }
+    ops2_result(c, ui, x + pad, buttons_y - 46, inner_w, 2);
+    let ack = crate::settings::get().setup_ack_kvm_tcg;
+    ops2_buttons(
+        c,
+        ui,
+        x + pad,
+        inner_w,
+        buttons_y,
+        mouse,
+        seen,
+        &[
+            ("診断バンドル保存", Action::DiagBundleSave, !ui.ops2_busy),
+            (
+                if ack {
+                    "TCG運用確認を取り消す"
+                } else {
+                    "TCG運用を確認済みにする"
+                },
+                Action::SetupAckTcg,
+                true,
+            ),
+            (
+                "インストーラーへ（移行）",
+                Action::OpenInstallerMigrate,
+                true,
+            ),
+            ("再読み込み", Action::Ops2Refresh, true),
+        ],
+    );
+}
+
+/// External backup (candidate devices + run) and notification
+/// test send (feature 2). Detailed config lives in the Web GUI
+/// host settings; this tab shows it and runs it.
+fn render_ops_ext_notify(
+    c: &mut Canvas,
+    _snap: &Snap,
+    ui: &mut Ui,
+    r: Rect,
+    mouse: (i32, i32),
+    seen: bool,
+) {
+    let (x, y, w, h) = r;
+    let pad = 16;
+    let inner_w = w - pad * 2;
+    let buttons_y = y + h - 56;
+    let limit = buttons_y - 72;
+    let settings = crate::settings::get();
+    let mut cy = y + 58;
+    section_title(c, x + pad, cy, inner_w, "通知（Webhook / メール）");
+    cy += 38;
+    c.text(
+        x + pad + 12,
+        cy,
+        &truncate_px(&settings.notify.summary(), inner_w - 12),
+        TEXT,
+        1,
+    );
+    cy += 24;
+    c.text(
+        x + pad + 12,
+        cy,
+        if settings.notify.has_webhook() || settings.notify.has_smtp() {
+            "テスト送信で届くか確認できます。宛先の変更はWeb GUIホスト設定から。"
+        } else {
+            "未設定です。Web GUIホスト設定でWebhook URLかSMTPを設定してください。"
+        },
+        MUTED,
+        1,
+    );
+    cy += 32;
+    section_title(
+        c,
+        x + pad,
+        cy,
+        inner_w,
+        "外部バックアップ（USBディスク等へコピー）",
+    );
+    cy += 38;
+    let ext = &settings.ext_backup;
+    c.text(
+        x + pad + 12,
+        cy,
+        &truncate_px(
+            &format!(
+                "設定: {} / 方式 {} / {} / フォルダ {} / 保持{}世代 / バックアップ後に自動{}",
+                if ext.enabled { "有効" } else { "無効" },
+                ext.mode,
+                if ext.mode == "dir" {
+                    if ext.dir.is_empty() {
+                        "先未設定".to_string()
+                    } else {
+                        ext.dir.clone()
+                    }
+                } else if ext.device.is_empty() {
+                    "デバイス未選択".to_string()
+                } else {
+                    format!("/dev/{}", ext.device)
+                },
+                ext.subdir,
+                ext.keep,
+                if ext.after_backup {
+                    "コピー"
+                } else {
+                    "しない"
+                }
+            ),
+            inner_w - 12,
+        ),
+        TEXT,
+        1,
+    );
+    cy += 26;
+    c.text_bold(x + pad, cy, "候補デバイス（クリックで選択）", TEXT, 1);
+    cy += 26;
+    let candidates = ui
+        .ops2_cache
+        .as_ref()
+        .map(|cache| cache.ext_candidates.clone())
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        c.text(
+            x + pad + 12,
+            cy,
+            "候補がありません。USBディスク（ext4/exFAT/NTFS/FAT32）を挿して再読み込みしてください。",
+            MUTED,
+            1,
+        );
+        cy += 26;
+    }
+    for cand in candidates.iter().take(6) {
+        if cy > limit - 30 {
+            break;
+        }
+        let is_sel = ui.ext_selected.as_deref() == Some(cand.device.as_str());
+        if is_sel {
+            c.fill(x + pad, cy - 3, inner_w, 30, ACCENT);
+        }
+        let fg = if is_sel { WHITE } else { TEXT };
+        c.text(
+            x + pad + 12,
+            cy,
+            &truncate_px(
+                &format!(
+                    "/dev/{}  {}  {}  {}{}{}{}",
+                    cand.device,
+                    if cand.label.is_empty() {
+                        "（ラベルなし）"
+                    } else {
+                        &cand.label
+                    },
+                    cand.fstype,
+                    crate::vm::fmt_bytes(cand.size_bytes),
+                    if cand.usb { " USB" } else { "" },
+                    if cand.removable {
+                        " リムーバブル"
+                    } else {
+                        ""
+                    },
+                    if cand.mounted_at.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" マウント中:{}", cand.mounted_at)
+                    }
+                ),
+                inner_w - 24,
+            ),
+            fg,
+            1,
+        );
+        ui.btn(
+            (x + pad, cy - 3, inner_w, 30),
+            Action::ExtBackupSelect(cand.device.clone()),
+            true,
+        );
+        cy += 30;
+    }
+    if cy < limit - 20 {
+        c.text(
+            x + pad,
+            cy + 2,
+            "コピー後にSHA-256で検証し、世代整理してからアンマウントします（FAT32は4GiB超不可）。",
+            MUTED,
+            1,
+        );
+    }
+    ops2_result(c, ui, x + pad, buttons_y - 68, inner_w, 3);
+    let can_test = settings.notify.has_webhook() || settings.notify.has_smtp();
+    ops2_buttons(
+        c,
+        ui,
+        x + pad,
+        inner_w,
+        buttons_y,
+        mouse,
+        seen,
+        &[
+            (
+                "通知テスト送信",
+                Action::NotifyTestSend,
+                can_test && !ui.ops2_busy,
+            ),
+            (
+                "選択デバイスへ実行",
+                Action::ExtBackupRun,
+                ui.ext_selected.is_some() && !ui.ops2_busy,
+            ),
+            (
+                "設定済み先へ実行",
+                Action::ExtBackupRunConfigured,
+                settings.ext_backup.enabled && !ui.ops2_busy,
+            ),
+            ("再読み込み", Action::Ops2Refresh, true),
+        ],
+    );
+}
+
+/// History graphs: host CPU / RAM / data usage lines plus the
+/// latest per-VM samples (feature 3).
+fn render_ops_history(
+    c: &mut Canvas,
+    _snap: &Snap,
+    ui: &mut Ui,
+    r: Rect,
+    mouse: (i32, i32),
+    seen: bool,
+) {
+    let (x, y, w, h) = r;
+    let pad = 16;
+    let inner_w = w - pad * 2;
+    let buttons_y = y + h - 56;
+    let settings = crate::settings::get();
+    let history = ui
+        .ops2_cache
+        .as_ref()
+        .map(|cache| cache.history.clone())
+        .unwrap_or_default();
+    let mut cy = y + 58;
+    c.text(
+        x + pad,
+        cy,
+        &truncate_px(
+            &format!(
+                "記録{} / {}秒間隔 / {}日保持 / サンプル{}件",
+                if settings.history.enabled {
+                    "有効"
+                } else {
+                    "無効（Web GUIホスト設定で有効化）"
+                },
+                settings.history.interval_secs,
+                settings.history.keep_days,
+                history.len()
+            ),
+            inner_w,
+        ),
+        MUTED,
+        1,
+    );
+    cy += 28;
+    let now = crate::state::unix_now();
+    let span: i64 = match ui.hist_range {
+        0 => 24 * 3600,
+        1 => 7 * 24 * 3600,
+        _ => i64::MAX / 2,
+    };
+    let samples: Vec<&crate::ops2::HistorySample> =
+        history.iter().filter(|s| now - s.unix <= span).collect();
+    // Legend + latest values.
+    let latest = samples.last().copied();
+    let legend: [(&str, u32, String); 3] = [
+        (
+            "CPU",
+            ACCENT,
+            latest
+                .and_then(|s| s.cpu_pct)
+                .map(|v| format!("{v:.0}%"))
+                .unwrap_or_else(|| "-".into()),
+        ),
+        (
+            "RAM",
+            GREEN,
+            latest
+                .map(|s| format!("{:.0}%", s.mem_used_pct))
+                .unwrap_or_else(|| "-".into()),
+        ),
+        (
+            "データ",
+            RED_LIGHT,
+            latest
+                .map(|s| format!("{:.0}%", s.data_used_pct))
+                .unwrap_or_else(|| "-".into()),
+        ),
+    ];
+    let mut lx = x + pad;
+    for (label, color, value) in &legend {
+        c.fill(lx, cy + 4, 18, 8, *color);
+        let text = format!("{label} {value}");
+        c.text(lx + 24, cy, &text, TEXT, 1);
+        lx += 24 + text_width(&text, 1) + 28;
+    }
+    if let Some(s) = latest {
+        c.text_right(
+            x + pad + inner_w,
+            cy,
+            &format!(
+                "負荷{:.2} 温度{} 稼働VM{}/{}",
+                s.load1,
+                s.temp_max_c
+                    .map(|t| format!("{t:.0}℃"))
+                    .unwrap_or_else(|| "-".into()),
+                s.vms_running,
+                s.vms_total
+            ),
+            MUTED,
+            1,
+        );
+    }
+    cy += 28;
+    let graph_h = (buttons_y - 96 - cy).max(80);
+    let (gx, gy, gw, gh) = (x + pad + 44, cy, inner_w - 44, graph_h);
+    c.fill(gx, gy, gw, gh, FACE_LIGHT);
+    c.border(gx, gy, gw, gh, PANEL_EDGE);
+    for pct in [0, 25, 50, 75, 100] {
+        let ly = gy + gh - 1 - (gh - 1) * pct / 100;
+        if pct > 0 && pct < 100 {
+            c.fill(gx + 1, ly, gw - 2, 1, HEADER);
+        }
+        c.text_right(gx - 6, ly - 9, &format!("{pct}%"), MUTED, 1);
+    }
+    if samples.len() < 2 {
+        c.text(
+            gx + 16,
+            gy + gh / 2 - 10,
+            "履歴がまだありません（記録がたまると折れ線が出ます）",
+            MUTED,
+            1,
+        );
+    } else {
+        // Bucket-average to at most ~240 points so drawing stays
+        // cheap regardless of retention.
+        let buckets = 240usize.min(samples.len());
+        let per = samples.len() as f64 / buckets as f64;
+        let series: [fn(&crate::ops2::HistorySample) -> Option<f64>; 3] = [
+            |s| s.cpu_pct,
+            |s| Some(s.mem_used_pct),
+            |s| Some(s.data_used_pct),
+        ];
+        let colors = [ACCENT, GREEN, RED_LIGHT];
+        for (si, get) in series.iter().enumerate() {
+            let mut prev: Option<(i32, i32)> = None;
+            for b in 0..buckets {
+                let start = (b as f64 * per) as usize;
+                let end = (((b + 1) as f64 * per) as usize)
+                    .max(start + 1)
+                    .min(samples.len());
+                let values: Vec<f64> = samples[start..end].iter().filter_map(|s| get(s)).collect();
+                if values.is_empty() {
+                    prev = None;
+                    continue;
+                }
+                let avg = values.iter().sum::<f64>() / values.len() as f64;
+                let px = gx + 2 + (gw - 4) * b as i32 / (buckets.max(2) - 1) as i32;
+                let py = gy + gh - 2 - ((gh - 4) as f64 * (avg.clamp(0.0, 100.0) / 100.0)) as i32;
+                if let Some((ox, oy)) = prev {
+                    c.line(ox, oy, px, py, 2, colors[si]);
+                }
+                prev = Some((px, py));
+            }
+        }
+        c.text(
+            gx,
+            gy + gh + 6,
+            &fmt_unix_jst_gui(samples.first().unwrap().unix),
+            MUTED,
+            1,
+        );
+        c.text_right(
+            gx + gw,
+            gy + gh + 6,
+            &fmt_unix_jst_gui(samples.last().unwrap().unix),
+            MUTED,
+            1,
+        );
+    }
+    // Latest per-VM samples under the graph.
+    let mut vy = gy + gh + 32;
+    if let Some(s) = latest {
+        if s.vms.is_empty() {
+            if vy < buttons_y - 24 {
+                c.text(x + pad, vy, "稼働中VMのサンプルはありません。", MUTED, 1);
+            }
+        } else {
+            for (i, vm) in s.vms.iter().take(6).enumerate() {
+                let vx = x + pad + (i as i32 % 2) * (inner_w / 2);
+                let row_y = vy + (i as i32 / 2) * 23;
+                if row_y > buttons_y - 24 {
+                    break;
+                }
+                c.text(
+                    vx,
+                    row_y,
+                    &truncate_px(
+                        &format!(
+                            "VM{} CPU {} RSS {} MiB",
+                            vm.id,
+                            vm.cpu_pct
+                                .map(|v| format!("{v:.0}%"))
+                                .unwrap_or_else(|| "-".into()),
+                            vm.rss_mib
+                        ),
+                        inner_w / 2 - 12,
+                    ),
+                    TEXT,
+                    1,
+                );
+            }
+            vy += 23 * ((s.vms.len().min(6) as i32 + 1) / 2);
+        }
+    }
+    let _ = vy;
+    ops2_buttons(
+        c,
+        ui,
+        x + pad,
+        inner_w,
+        buttons_y,
+        mouse,
+        seen,
+        &[
+            ("24時間", Action::HistoryRange(0), ui.hist_range != 0),
+            ("7日", Action::HistoryRange(1), ui.hist_range != 1),
+            ("全期間", Action::HistoryRange(2), ui.hist_range != 2),
+            ("再読み込み", Action::Ops2Refresh, true),
+        ],
+    );
 }
 
 fn render_network(
@@ -7008,7 +9767,18 @@ fn render_network(
         kv(c, x + pad, cy, "ゲートウェイ", &gw, inner_w - 150);
         cy += 26;
         let dns = crate::sys::dns_servers();
-        kv(c, x + pad, cy, "DNS", &if dns.is_empty() { "なし".into() } else { dns.join(", ") }, inner_w - 150);
+        kv(
+            c,
+            x + pad,
+            cy,
+            "DNS",
+            &if dns.is_empty() {
+                "なし".into()
+            } else {
+                dns.join(", ")
+            },
+            inner_w - 150,
+        );
         cy += 26;
     }
     // list_ifaces walks sysfs; cache 2s instead of per frame
@@ -7082,7 +9852,19 @@ fn render_network(
         cy += 38;
     }
     for d in crate::hostdev::unsupported_nics().iter().take(3) {
-        c.text(x + pad + 12, cy, &truncate_px(&format!("ドライバなし（未対応NIC）: {} {}:{}", d.addr, d.vendor, d.device), inner_w - 24), 0xb0_2a_2a, 1);
+        c.text(
+            x + pad + 12,
+            cy,
+            &truncate_px(
+                &format!(
+                    "ドライバなし（未対応NIC）: {} {}:{}",
+                    d.addr, d.vendor, d.device
+                ),
+                inner_w - 24,
+            ),
+            0xb0_2a_2a,
+            1,
+        );
         cy += 24;
     }
     let br = (x + pad, cy + 6, 260, 40);
@@ -7096,7 +9878,14 @@ fn render_network(
     );
     ui.btn(br, Action::DhcpRenew, true);
     let bd2 = (x + pad + 272, cy + 6, 260, 40);
-    draw_button(c, bd2, "ネットワーク診断", seen && inside(mouse.0, mouse.1, bd2), true, false);
+    draw_button(
+        c,
+        bd2,
+        "ネットワーク診断",
+        seen && inside(mouse.0, mouse.1, bd2),
+        true,
+        false,
+    );
     ui.btn(bd2, Action::NetDiag, true);
     cy += 62;
     for line in ui.net_diag.iter().take(10) {
@@ -7431,6 +10220,12 @@ fn render_about(c: &mut Canvas, snap: &Snap, ui: &mut Ui, r: Rect, mouse: (i32, 
         "書いて再起動するだけ。失敗すれば自動で戻ります。",
         "VMディスク・設定・テンプレートは別データ領域にあり、",
         "更新が触れることはありません。",
+        "",
+        "本体GUIのコンソールはVNCです（フレームバッファ直描画で",
+        "SPICEクライアント描画基盤がないため）。SPICEはWeb GUIと",
+        "外部クライアント向けで、VM設定で有効化できます。",
+        "ストレージプールは「ストレージ」→「プール」、ピア/移行/",
+        "レプリケーションは「バックアップ/運用」→「ピア/移行」。",
         "",
         "GPS PPS（TokiOS）には、ttyのシリアル接続ではなく",
         "FTDIアダプタ自体のUSBパススルーを使ってください。",
@@ -8023,10 +10818,7 @@ fn render_confirm(c: &mut Canvas, confirm: &Confirm, ui: &mut Ui, mouse: (i32, i
                 "対象VMの定義とディスクを上書きします（対象VMは停止中のみ）。"
             },
         ),
-        Confirm::DeleteBackup(_) => (
-            "バックアップを削除しますか？",
-            "この操作は取り消せません。",
-        ),
+        Confirm::DeleteBackup(_) => ("バックアップを削除しますか？", "この操作は取り消せません。"),
         Confirm::RestoreHistory(_) => (
             "設定をこの時点へ戻しますか？",
             "稼働中VMの定義が変わる場合は拒否します。復元自体も履歴に残ります。",
@@ -8043,6 +10835,26 @@ fn render_confirm(c: &mut Canvas, confirm: &Confirm, ui: &mut Ui, mouse: (i32, i
             "全アカウントをリセットしますか？",
             "PINログインに戻ります。ロックアウト復旧用です。",
         ),
+        Confirm::PoolCreate => (
+            "プールを作成しますか？",
+            "選択ディスクは全消去され、btrfsプールとして初期化されます。この操作は取り消せません。",
+        ),
+        Confirm::PoolAdd => (
+            "ディスクを追加しますか？",
+            "追加ディスクは全消去され、プールへ組み込まれます。この操作は取り消せません。",
+        ),
+        Confirm::DeletePeer(_) => (
+            "ピアを削除しますか？",
+            "登録・定期複製・証明書ピンが削除されます。相手ホストのVMには影響しません。",
+        ),
+        Confirm::StartMigration(_, _) => (
+            "ライブマイグレーションを開始しますか？",
+            "稼働中VMをディスク込みで相手へ移します。成功するとこのホストのVMは移行済みになり起動できません。",
+        ),
+        Confirm::ClearMigrated(_) => (
+            "移行済みマークを解除しますか？",
+            "二重起動防止が外れます。移行先でVMが停止していることを確認済みの場合のみ解除してください。",
+        ),
     };
     let title = match confirm {
         Confirm::DeleteVm(id) => format!("VM {id} を削除しますか？"),
@@ -8052,14 +10864,47 @@ fn render_confirm(c: &mut Canvas, confirm: &Confirm, ui: &mut Ui, mouse: (i32, i
         Confirm::SnapshotDelete(id, name) => format!("VM {id} の「{name}」を削除しますか？"),
         Confirm::RestoreBackup(name, _) => format!("「{name}」から復元しますか？"),
         Confirm::DeleteBackup(name) => format!("「{name}」を削除しますか？"),
+        Confirm::DeletePeer(id) => format!("ピア {id} を削除しますか？"),
+        Confirm::StartMigration(id, peer) => {
+            format!("VM {id} をピア {peer} へ移行しますか？")
+        }
+        Confirm::ClearMigrated(id) => format!("VM {id} の移行済みマークを解除しますか？"),
         _ => title.to_string(),
     };
     c.text_bold(x + 24, y + 54, &truncate_px(&title, w - 48), TEXT, 1);
-    c.text(x + 24, y + 92, &truncate_px(body, w - 48), MUTED, 1);
-    if *confirm == Confirm::Install {
-        if let Some(disk) = &ui.install_disk {
-            c.text(x + 24, y + 120, &format!("対象: /dev/{disk}"), RED_LIGHT, 1);
-        }
+    for (i, line) in wrap_px(body, w - 48, 2).iter().enumerate() {
+        c.text(x + 24, y + 88 + i as i32 * 22, line, MUTED, 1);
+    }
+    // Destructive-target detail line (second confirmation must
+    // name exactly what will be erased / moved).
+    let detail = match confirm {
+        Confirm::Install => ui
+            .install_disk
+            .as_ref()
+            .map(|disk| format!("対象: /dev/{disk}")),
+        Confirm::PoolCreate => Some(format!(
+            "プール {}（{}）対象: {}",
+            ui.pool_form_id.trim(),
+            pool_kind_label(&ui.pool_form_kind),
+            ui.pool_form_members
+                .iter()
+                .map(|m| format!("/dev/{m}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        Confirm::PoolAdd => Some(format!(
+            "プール {} へ追加: {}",
+            ui.pool_selected.as_deref().unwrap_or("-"),
+            ui.pool_form_members
+                .iter()
+                .map(|m| format!("/dev/{m}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        _ => None,
+    };
+    if let Some(detail) = detail {
+        c.text(x + 24, y + 134, &truncate_px(&detail, w - 48), RED_LIGHT, 1);
     }
     let bw = (w - 72) / 2;
     let yes = (x + 24, y + h - 68, bw, 44);
@@ -8183,8 +11028,8 @@ fn spawn_live_console(vm: u32, addr: String, port: u16, password: String) -> Liv
     let (msg_tx, msg_rx) = channel::<LiveMsg>();
     std::thread::spawn(move || {
         // Interactive thread: nice 10 starved input/present on a
-    // 2-core host with a guest running; 5 still yields to guests.
-    crate::sys::set_thread_nice(5);
+        // 2-core host with a guest running; 5 still yields to guests.
+        crate::sys::set_thread_nice(5);
         // The guest VNC server may lag VM start by a moment.
         let mut conn = None;
         for _ in 0..30 {
@@ -8230,62 +11075,65 @@ fn spawn_live_console(vm: u32, addr: String, port: u16, password: String) -> Liv
             let _ = reader.set_read_timeout(None);
             std::thread::spawn(move || {
                 // Interactive thread: nice 10 starved input/present on a
-    // 2-core host with a guest running; 5 still yields to guests.
-    crate::sys::set_thread_nice(5);
+                // 2-core host with a guest running; 5 still yields to guests.
+                crate::sys::set_thread_nice(5);
                 let mut fb =
                     crate::rfb::Framebuffer::new(init.width as usize, init.height as usize);
                 // Any panic in decode/crop must mark the console
                 // dead so auto-reconnect fires, not freeze it
                 // with alive=true forever (audit C-M7).
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                loop {
-                    match crate::rfb::read_server_message(&mut reader, &mut fb) {
-                        Ok(Some(dirty)) => {
-                            // Clamp dirty to the framebuffer.
-                            let (dx, dy, dw, dh) = (
-                                dirty.0.min(fb.w),
-                                dirty.1.min(fb.h),
-                                dirty.2.min(fb.w.saturating_sub(dirty.0.min(fb.w))),
-                                dirty.3.min(fb.h.saturating_sub(dirty.1.min(fb.h))),
-                            );
-                            let dirty = (dx, dy, dw, dh);
-                            let mut px = Vec::with_capacity(dw * dh);
-                            for yy in dy..(dy + dh).min(fb.h) {
-                                let row = yy * fb.w;
-                                px.extend_from_slice(&fb.px[row + dx..row + (dx + dw).min(fb.w)]);
+                    loop {
+                        match crate::rfb::read_server_message(&mut reader, &mut fb) {
+                            Ok(Some(dirty)) => {
+                                // Clamp dirty to the framebuffer.
+                                let (dx, dy, dw, dh) = (
+                                    dirty.0.min(fb.w),
+                                    dirty.1.min(fb.h),
+                                    dirty.2.min(fb.w.saturating_sub(dirty.0.min(fb.w))),
+                                    dirty.3.min(fb.h.saturating_sub(dirty.1.min(fb.h))),
+                                );
+                                let dirty = (dx, dy, dw, dh);
+                                let mut px = Vec::with_capacity(dw * dh);
+                                for yy in dy..(dy + dh).min(fb.h) {
+                                    let row = yy * fb.w;
+                                    px.extend_from_slice(
+                                        &fb.px[row + dx..row + (dx + dw).min(fb.w)],
+                                    );
+                                }
+                                // Pad rows if the dirty rect ran past the edge.
+                                while px.len() < dw * dh {
+                                    px.push(0);
+                                }
+                                let msg = LiveMsg::Frame {
+                                    w: fb.w,
+                                    h: fb.h,
+                                    dirty,
+                                    px,
+                                    frames: fb.frames,
+                                };
+                                if msg_tx.send(msg).is_err() {
+                                    break;
+                                }
+                                if crate::rfb::send_update_request(
+                                    &mut reader,
+                                    true,
+                                    fb.w as u16,
+                                    fb.h as u16,
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
                             }
-                            // Pad rows if the dirty rect ran past the edge.
-                            while px.len() < dw * dh {
-                                px.push(0);
-                            }
-                            let msg = LiveMsg::Frame {
-                                w: fb.w,
-                                h: fb.h,
-                                dirty,
-                                px,
-                                frames: fb.frames,
-                            };
-                            if msg_tx.send(msg).is_err() {
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ =
+                                    msg_tx.send(LiveMsg::Status(format!("切断されました: {e}")));
                                 break;
                             }
-                            if crate::rfb::send_update_request(
-                                &mut reader,
-                                true,
-                                fb.w as u16,
-                                fb.h as u16,
-                            )
-                            .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            let _ = msg_tx.send(LiveMsg::Status(format!("切断されました: {e}")));
-                            break;
                         }
                     }
-                }
                 }));
                 if result.is_err() {
                     let _ = msg_tx.send(LiveMsg::Status(
@@ -8490,7 +11338,242 @@ fn release_grab(ui: &mut Ui) {
     ui.console_buttons = 0;
 }
 
+// ------------------------------------------- v0.13.0 actions ----
+
+fn pool_members_eligible(ui: &Ui) -> Result<(), String> {
+    if let Some(cache) = &ui.pool_cache {
+        for member in &ui.pool_form_members {
+            match cache.candidates.iter().find(|d| &d.name == member) {
+                Some(disk) if disk.eligible() => {}
+                Some(disk) => {
+                    return Err(format!(
+                        "ディスク {member} は使用できません: {}",
+                        disk.blocked.as_deref().unwrap_or("使用不可")
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "ディスク {member} が候補一覧にありません（「状態を更新」で再取得）"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pool_create_def(ui: &Ui) -> Result<crate::pool::PoolDef, String> {
+    let id = ui.pool_form_id.trim().to_string();
+    if !crate::pool::valid_pool_id(&id) {
+        return Err("プールIDが不正です（小文字英数と-、1〜24文字、default不可）".into());
+    }
+    let mut name = ui.pool_form_name.trim().to_string();
+    if name.is_empty() {
+        name = id.clone();
+    }
+    if name.chars().count() > 48 || name.chars().any(|c| c.is_control()) {
+        return Err("プール名は48文字以内の1行にしてください".into());
+    }
+    if !crate::pool::valid_pool_kind(&ui.pool_form_kind) {
+        return Err("プール種別は single/mirror のみです".into());
+    }
+    if ui.pool_form_members.is_empty() {
+        return Err("初期化する候補ディスクを選択してください".into());
+    }
+    if ui.pool_form_kind == "mirror" && ui.pool_form_members.len() < 2 {
+        return Err("mirrorプールには2台以上のディスクが必要です".into());
+    }
+    pool_members_eligible(ui)?;
+    if crate::settings::get().pools.iter().any(|p| p.id == id) {
+        return Err(format!(
+            "プール {id} は既に登録されています（未マウントなら一覧で選んで「再マウント」）"
+        ));
+    }
+    let expected = format!("FORMAT {id}");
+    if ui.pool_form_confirm.trim() != expected {
+        return Err(format!(
+            "確認文字列が一致しません。対象ディスクの全データが消去されます。実行するには「{expected}」と正確に入力してください"
+        ));
+    }
+    Ok(crate::pool::PoolDef {
+        id,
+        name,
+        kind: ui.pool_form_kind.clone(),
+        members: ui.pool_form_members.clone(),
+        created: crate::state::unix_now(),
+    })
+}
+
+fn pool_add_target(ui: &Ui) -> Result<(crate::pool::PoolDef, String), String> {
+    let Some(pool_id) = ui.pool_selected.clone() else {
+        return Err("追加先プールを一覧で選択してください".into());
+    };
+    if pool_id == crate::pool::DEFAULT_POOL_ID {
+        return Err("既定プールにはディスクを追加できません（追加プールを選択）".into());
+    }
+    let def = crate::settings::get()
+        .pools
+        .into_iter()
+        .find(|p| p.id == pool_id)
+        .ok_or_else(|| format!("プール {pool_id} が登録されていません"))?;
+    if ui.pool_form_members.len() != 1 {
+        return Err("追加する候補ディスクを1台選択してください".into());
+    }
+    pool_members_eligible(ui)?;
+    let expected = format!("FORMAT {}", def.id);
+    if ui.pool_form_confirm.trim() != expected {
+        return Err(format!(
+            "確認文字列が一致しません。追加ディスクの全データが消去されます。実行するには「{expected}」と正確に入力してください"
+        ));
+    }
+    Ok((def, ui.pool_form_members[0].clone()))
+}
+
+fn persist_pool_def(def: &crate::pool::PoolDef, replace: bool) -> Result<(), String> {
+    let def = def.clone();
+    update_host_gui(|host| {
+        if let Some(slot) = host.pools.iter_mut().find(|p| p.id == def.id) {
+            if replace {
+                *slot = def;
+                return Ok(());
+            }
+            return Err(format!("プール {} は既に登録されています", def.id));
+        }
+        host.pools.push(def);
+        Ok(())
+    })
+}
+
+fn start_pool_create(ui: &mut Ui) {
+    let def = match pool_create_def(ui) {
+        Ok(def) => def,
+        Err(e) => {
+            ui.v013_result = e.clone();
+            ui.set_message(e);
+            return;
+        }
+    };
+    let confirm = ui.pool_form_confirm.trim().to_string();
+    ui.pool_form_confirm.clear();
+    ui.form_edit = None;
+    ui.pool_selected = Some(def.id.clone());
+    let label = format!("プール {} の作成", def.id);
+    spawn_v013(ui, &label, move || {
+        match crate::pool::create_pool(&crate::vm::data_dir(), &def, &confirm) {
+            Ok(msg) => match persist_pool_def(&def, false) {
+                Ok(()) => format!("プール「{}」を作成しました。{msg}", def.name),
+                Err(e) => format!(
+                    "プール {} は作成・マウント済みですが定義保存に失敗しました: {e}（再起動前に設定を確認してください）",
+                    def.id
+                ),
+            },
+            Err(e)
+                if e.contains("フォーマット済み")
+                    && e.contains("マウントできませんでした") =>
+            {
+                // Formatted but not mounted: keep the definition
+                // so the operator can fix the cause and retry
+                // with 再マウント instead of reformatting.
+                match persist_pool_def(&def, true) {
+                    Ok(()) => format!(
+                        "{e} 定義を保存しました。原因を直して一覧の「再マウント」で再試行してください。"
+                    ),
+                    Err(pe) => format!("{e} 定義保存にも失敗しました: {pe}"),
+                }
+            }
+            Err(e) => format!("プール作成に失敗しました（定義は保存していません）: {e}"),
+        }
+    });
+}
+
+fn start_pool_add(ui: &mut Ui) {
+    let (mut def, disk) = match pool_add_target(ui) {
+        Ok(pair) => pair,
+        Err(e) => {
+            ui.v013_result = e.clone();
+            ui.set_message(e);
+            return;
+        }
+    };
+    let confirm = ui.pool_form_confirm.trim().to_string();
+    ui.pool_form_confirm.clear();
+    ui.form_edit = None;
+    let label = format!("プール {} へのディスク追加", def.id);
+    spawn_v013(ui, &label, move || {
+        match crate::pool::add_device(&crate::vm::data_dir(), &mut def, &disk, &confirm) {
+            // Ok includes the balance-start-failure warning:
+            // the member list is already updated on disk, so
+            // persist it either way.
+            Ok(msg) => match persist_pool_def(&def, true) {
+                Ok(()) => msg,
+                Err(e) => format!(
+                    "{msg} ただしメンバー定義の保存に失敗しました: {e}（ディスクは追加済みです。設定を確認してください）"
+                ),
+            },
+            Err(e) => format!("ディスク追加に失敗しました（定義は変更していません）: {e}"),
+        }
+    });
+}
+
+fn register_peer(ui: &mut Ui) {
+    let peer = crate::migrate::PeerDef {
+        id: ui.peer_form_id.trim().to_string(),
+        name: ui.peer_form_name.trim().to_string(),
+        address: ui.peer_form_address.trim().to_string(),
+        token: ui.peer_form_token.trim().to_string(),
+        created: crate::state::unix_now(),
+    };
+    let result = (|| -> Result<String, String> {
+        crate::migrate::validate_peer(&peer)?;
+        // Same token shape migrate requires at use time; the
+        // token itself is never echoed or logged.
+        let secret = peer.token.strip_prefix("yado_").unwrap_or("");
+        if secret.len() != 64 || !secret.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(
+                "APIトークンが不正です（相手ホストで発行した読み書きトークン yado_… を入力）"
+                    .into(),
+            );
+        }
+        let existed = crate::settings::get().peers.iter().any(|p| p.id == peer.id);
+        let name = peer.name.clone();
+        let id = peer.id.clone();
+        update_host_gui(|host| {
+            if let Some(slot) = host.peers.iter_mut().find(|p| p.id == peer.id) {
+                let created = slot.created;
+                *slot = peer;
+                slot.created = created;
+            } else {
+                if host.peers.len() >= 16 {
+                    return Err("ピアは16台までです".into());
+                }
+                host.peers.push(peer);
+            }
+            Ok(())
+        })?;
+        Ok(format!(
+            "ピア「{name}」（{id}）を{}しました",
+            if existed { "更新" } else { "登録" }
+        ))
+    })();
+    match result {
+        Ok(msg) => {
+            ui.peer_selected = Some(ui.peer_form_id.trim().to_string());
+            ui.peer_form_token.clear();
+            ui.form_edit = None;
+            ui.v013_result = msg.clone();
+            ui.set_message(msg);
+        }
+        Err(e) => {
+            ui.v013_result = e.clone();
+            ui.set_message(e);
+        }
+    }
+}
+
 fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
+    if !matches!(action, Action::FormFocus(_)) {
+        ui.form_edit = None;
+    }
     match action {
         Action::SelectVm(id) => {
             ui.selected = Some(id);
@@ -8565,9 +11648,7 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                                 let _ = crate::sys::reboot();
                             });
                         }
-                        Err(e) => ui.set_message(format!(
-                            "再起動を中止しました: {e}"
-                        )),
+                        Err(e) => ui.set_message(format!("再起動を中止しました: {e}")),
                     }
                 }
                 Some(Confirm::Shutdown) => {
@@ -8583,9 +11664,7 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                                 let _ = crate::sys::poweroff();
                             });
                         }
-                        Err(e) => ui.set_message(format!(
-                            "シャットダウンを中止しました: {e}"
-                        )),
+                        Err(e) => ui.set_message(format!("シャットダウンを中止しました: {e}")),
                     }
                 }
                 Some(Confirm::Install) => {
@@ -8626,7 +11705,8 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                 }
                 Some(Confirm::RestoreBackup(name, clone)) => {
                     let target = if clone {
-                        let used: Vec<u32> = crate::vm::statuses().iter().map(|s| s.def.id).collect();
+                        let used: Vec<u32> =
+                            crate::vm::statuses().iter().map(|s| s.def.id).collect();
                         let mut next = 100u32;
                         while used.contains(&next) {
                             next += 1;
@@ -8674,7 +11754,8 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                 }
                 Some(Confirm::ResetAccounts) => {
                     match crate::accounts::reset_all() {
-                        Ok(()) => ui.set_message("全アカウントをリセットしました（PINログインに戻ります）"),
+                        Ok(()) => ui
+                            .set_message("全アカウントをリセットしました（PINログインに戻ります）"),
                         Err(e) => ui.set_message(e),
                     }
                     ui.account_selected = None;
@@ -8685,6 +11766,78 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                     Ok(msg) => ui.set_message(msg),
                     Err(e) => ui.set_message(e),
                 },
+                Some(Confirm::PoolCreate) => start_pool_create(ui),
+                Some(Confirm::PoolAdd) => start_pool_add(ui),
+                Some(Confirm::DeletePeer(peer_id)) => {
+                    let job_active = crate::migrate::job_status()
+                        .map(|j| j.is_active() && j.peer_id == peer_id)
+                        .unwrap_or(false);
+                    if job_active {
+                        ui.set_message("このピアへの移行が実行中のため削除できません");
+                    } else if crate::migrate::replica_running() {
+                        ui.set_message("レプリケーション実行中のため削除できません");
+                    } else {
+                        let result = update_host_gui(|host| {
+                            host.peers.retain(|p| p.id != peer_id);
+                            host.replicas.retain(|r| r.peer_id != peer_id);
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => {
+                                let _ = crate::migrate::forget_peer_pin(&peer_id);
+                                if ui.peer_selected.as_deref() == Some(peer_id.as_str()) {
+                                    ui.peer_selected = None;
+                                }
+                                ui.replica_selected = None;
+                                let msg = format!(
+                                    "ピア {peer_id} を削除しました（定期複製・証明書ピンも削除）"
+                                );
+                                ui.v013_result = msg.clone();
+                                ui.set_message(msg);
+                            }
+                            Err(e) => ui.set_message(e),
+                        }
+                    }
+                }
+                Some(Confirm::StartMigration(vm_id, peer_id)) => {
+                    match crate::migrate::start_migration(vm_id, &peer_id) {
+                        Ok(msg) => {
+                            ui.v013_result = msg.clone();
+                            ui.set_message(msg);
+                        }
+                        Err(e) => {
+                            ui.v013_result = e.clone();
+                            ui.set_message(e);
+                        }
+                    }
+                }
+                Some(Confirm::ClearMigrated(vm_id)) => {
+                    if crate::vm::is_running(vm_id) {
+                        ui.set_message("稼働中のVMの移行済みマークは解除できません");
+                    } else {
+                        crate::vm::set_config_source("gui");
+                        let result = crate::vm::save_config_mutated(|cfg| {
+                            match cfg.vms.iter_mut().find(|v| v.id == vm_id) {
+                                Some(vm) => {
+                                    vm.migrated_to.clear();
+                                    Ok(())
+                                }
+                                None => Err(format!("VM {vm_id} がありません")),
+                            }
+                        });
+                        match result {
+                            Ok(cfg) => {
+                                crate::settings::adopt(cfg.host.clone());
+                                let msg = format!(
+                                    "VM {vm_id} の移行済みマークを解除しました（このホストで起動できます）"
+                                );
+                                ui.v013_result = msg.clone();
+                                ui.set_message(msg);
+                            }
+                            Err(e) => ui.set_message(e),
+                        }
+                    }
+                }
                 None => {}
             }
         }
@@ -8737,6 +11890,9 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
             ui.open_app(app);
             if app == App::Snapshots {
                 refresh_snapshots(ui);
+            }
+            if app == App::Storage && ui.storage_tab == 1 {
+                refresh_pool_cache(ui, false);
             }
             if app == App::Console {
                 request_console_shot(ui);
@@ -8867,7 +12023,9 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                     match crate::sys::dhcp_acquire(&iface, Duration::from_secs(5)) {
                         Ok(lease) => {
                             for other in ifaces.iter().filter(|i| {
-                                i.name != iface && !i.is_bridge && i.master.is_empty()
+                                i.name != iface
+                                    && !i.is_bridge
+                                    && i.master.is_empty()
                                     && !i.addr.is_empty()
                             }) {
                                 crate::sys::clear_iface_config(&other.name);
@@ -8884,7 +12042,9 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                         Err(e) => crate::state::log_line(format!("[gui] DHCP再取得失敗: {e}")),
                     }
                 } else {
-                    crate::state::log_line("[gui] DHCP再取得: リンクのあるインターフェースがありません".to_string());
+                    crate::state::log_line(
+                        "[gui] DHCP再取得: リンクのあるインターフェースがありません".to_string(),
+                    );
                 }
                 crate::hostdev::reconcile_network(false);
             });
@@ -8917,12 +12077,12 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                 });
             }
             ui.ifaces_cache.1 = Instant::now() - Duration::from_secs(10);
-            std::thread::spawn(move || {
-                match crate::hostdev::apply_roles_change(new_roles) {
+            std::thread::spawn(
+                move || match crate::hostdev::apply_roles_change(new_roles) {
                     Ok(msg) => crate::state::log_line(format!("[net] {msg}")),
                     Err(e) => crate::state::log_line(format!("[net] NIC役割変更失敗: {e}")),
-                }
-            });
+                },
+            );
             ui.set_message(format!(
                 "NIC役割を{}へ変更しています（60秒以内に確定）",
                 crate::settings::role_label(next)
@@ -8978,6 +12138,141 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
             Err(e) => ui.set_message(&e),
         },
         Action::OpsTab(tab) => ui.ops_tab = tab,
+        Action::Ops2Refresh => {
+            ui.ops2_cache = None;
+            ui.set_message("運用情報を再読み込みしました");
+        }
+        Action::HistoryRange(range) => ui.hist_range = range.min(2),
+        Action::ExtBackupSelect(device) => ui.ext_selected = Some(device),
+        Action::OpenInstallerMigrate => {
+            ui.migrate = true;
+            ui.open_app(App::Installer);
+            ui.set_message("移行インストール: 対象ディスクを選んでください（全消去されます）");
+        }
+        Action::SetupAckTcg => {
+            let mut settings = crate::settings::get();
+            settings.setup_ack_kvm_tcg = !settings.setup_ack_kvm_tcg;
+            let ack = settings.setup_ack_kvm_tcg;
+            match crate::settings::update(settings) {
+                Ok(()) => {
+                    ui.ops2_cache = None;
+                    ui.set_message(if ack {
+                        "TCG運用を確認済みにしました"
+                    } else {
+                        "TCG運用の確認を取り消しました"
+                    });
+                }
+                Err(e) => ui.set_message(e),
+            }
+        }
+        Action::DiagBundleSave => {
+            if !ui.ops2_busy {
+                ui.ops2_busy = true;
+                ui.ops2_result.clear();
+                let tx = ui.ops2_tx.clone();
+                std::thread::spawn(move || {
+                    let msg = match crate::ops2::save_diag_bundle(
+                        &crate::ops2::DiagOptions::default(),
+                    ) {
+                        Ok(path) => format!(
+                            "診断バンドルを保存しました: {}（秘密情報は除外/マスク済み。Web GUIからダウンロードできます）",
+                            path.display()
+                        ),
+                        Err(e) => format!("診断バンドル保存失敗: {e}"),
+                    };
+                    crate::state::log_line(format!("[gui] {msg}"));
+                    let _ = tx.send(msg);
+                });
+                ui.set_message("診断バンドルを生成しています…");
+            }
+        }
+        Action::NotifyTestSend => {
+            if !ui.ops2_busy {
+                ui.ops2_busy = true;
+                ui.ops2_result.clear();
+                let cfg = crate::settings::get().notify;
+                let tx = ui.ops2_tx.clone();
+                std::thread::spawn(move || {
+                    let msg = match crate::ops2::notify_test(&cfg) {
+                        Ok(results) => results
+                            .iter()
+                            .map(|r| {
+                                format!(
+                                    "{}: {}（{}）",
+                                    r.channel,
+                                    if r.ok { "送信成功" } else { "送信失敗" },
+                                    r.detail
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                        Err(e) => format!("通知テスト失敗: {e}"),
+                    };
+                    crate::state::log_line(format!("[gui] 通知テスト: {msg}"));
+                    let _ = tx.send(msg);
+                });
+                ui.set_message("通知テストを送信しています…");
+            }
+        }
+        Action::ExtBackupRunConfigured => {
+            if !ui.ops2_busy {
+                ui.ops2_busy = true;
+                ui.ops2_result.clear();
+                let cfg = crate::settings::get().ext_backup;
+                let tx = ui.ops2_tx.clone();
+                std::thread::spawn(move || {
+                    let msg = match crate::ops2::run_ext_backup(&cfg, None) {
+                        Ok(report) => {
+                            let mut msg = report.summary();
+                            if !report.errors.is_empty() {
+                                msg.push_str(&format!(" エラー: {}", report.errors.join(" / ")));
+                            }
+                            msg
+                        }
+                        Err(e) => format!("外部バックアップ失敗: {e}"),
+                    };
+                    crate::state::log_line(format!("[gui] {msg}"));
+                    let _ = tx.send(msg);
+                });
+                ui.set_message("設定済み先へ外部バックアップしています…（検証込み）");
+            }
+        }
+        Action::ExtBackupRun => {
+            if !ui.ops2_busy {
+                if let Some(device) = ui.ext_selected.clone() {
+                    ui.ops2_busy = true;
+                    ui.ops2_result.clear();
+                    let mut cfg = crate::settings::get().ext_backup;
+                    cfg.enabled = true;
+                    cfg.mode = "usb".into();
+                    cfg.device = device.clone();
+                    let tx = ui.ops2_tx.clone();
+                    std::thread::spawn(move || {
+                        let msg = match crate::ops2::run_ext_backup(&cfg, None) {
+                            Ok(report) => {
+                                let mut msg = report.summary();
+                                if !report.errors.is_empty() {
+                                    msg.push_str(&format!(
+                                        " エラー: {}",
+                                        report.errors.join(" / ")
+                                    ));
+                                }
+                                msg.push_str("（アンマウント済み、取り外せます）");
+                                msg
+                            }
+                            Err(e) => format!("外部バックアップ失敗: {e}"),
+                        };
+                        crate::state::log_line(format!("[gui] {msg}"));
+                        let _ = tx.send(msg);
+                    });
+                    ui.set_message(format!(
+                        "/dev/{device} へ外部バックアップしています…（検証込み）"
+                    ));
+                } else {
+                    ui.set_message("候補デバイスを選択してください");
+                }
+            }
+        }
         Action::SelectBackup(name) => ui.backup_selected = Some(name),
         Action::BackupSelectedVm => {
             if let Some(id) = ui.selected {
@@ -9052,7 +12347,8 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
             } else {
                 match crate::accounts::create(&name, &pw, crate::accounts::Role::Admin) {
                     Ok(()) => {
-                        ui.ops_secret = format!("新規管理者 {name} / パスワード {pw}（この画面でのみ表示）");
+                        ui.ops_secret =
+                            format!("新規管理者 {name} / パスワード {pw}（この画面でのみ表示）");
                         ui.account_selected = Some(name);
                         ui.set_message("管理者を作成しました（PIN単独ログインは無効になります）");
                     }
@@ -9081,7 +12377,9 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                     .map(|a| a.role);
                 if let Some(role) = cur {
                     match crate::accounts::set_role(&name, role.next()) {
-                        Ok(()) => ui.set_message(format!("アカウント {name} のロールを変更しました")),
+                        Ok(()) => {
+                            ui.set_message(format!("アカウント {name} のロールを変更しました"))
+                        }
                         Err(e) => ui.set_message(e),
                     }
                 }
@@ -9095,7 +12393,8 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                 } else {
                     match crate::accounts::set_password(&name, &pw) {
                         Ok(()) => {
-                            ui.ops_secret = format!("{name} 新パスワード {pw}（この画面でのみ表示）");
+                            ui.ops_secret =
+                                format!("{name} 新パスワード {pw}（この画面でのみ表示）");
                             ui.set_message("パスワードを再生成しました");
                         }
                         Err(e) => ui.set_message(e),
@@ -9111,7 +12410,8 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                 } else {
                     match crate::accounts::set_vnc_password(&name, &pw) {
                         Ok(()) => {
-                            ui.ops_secret = format!("{name} VNCパスワード {pw}（この画面でのみ表示）");
+                            ui.ops_secret =
+                                format!("{name} VNCパスワード {pw}（この画面でのみ表示）");
                             ui.set_message("VNCパスワードを再生成しました");
                         }
                         Err(e) => ui.set_message(e),
@@ -9161,7 +12461,320 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                         Err(e) => crate::state::log_line(format!("[gui] ディスク拡張失敗: {e}")),
                     }
                 });
-                ui.set_message(format!("VM {id} ディスク1を {} GiBへ拡張しています…", cur + 1));
+                ui.set_message(format!(
+                    "VM {id} ディスク1を {} GiBへ拡張しています…",
+                    cur + 1
+                ));
+            }
+        }
+        Action::StorageTab(tab) => {
+            ui.storage_tab = tab.min(1);
+            if ui.storage_tab == 0 {
+                ui.form_edit = None;
+            } else {
+                refresh_pool_cache(ui, false);
+            }
+        }
+        Action::PoolSelect(id) => {
+            ui.pool_selected = Some(id);
+            ui.pool_form_confirm.clear();
+        }
+        Action::PoolRefresh => {
+            refresh_pool_cache(ui, true);
+            ui.set_message("プール状態を再取得しています…");
+        }
+        Action::PoolRemount => {
+            if let Some(def) = ui.pool_selected.as_deref().and_then(|id| {
+                crate::settings::get()
+                    .pools
+                    .into_iter()
+                    .find(|p| p.id == id)
+            }) {
+                let label = format!("プール {} の再マウント", def.id);
+                spawn_v013(ui, &label, move || {
+                    match crate::pool::ensure_mounted(&crate::vm::data_dir(), &def) {
+                        Ok(msg) => msg,
+                        Err(e) => format!("再マウントに失敗しました: {e}"),
+                    }
+                });
+            } else {
+                ui.set_message("再マウントする追加プールを選択してください");
+            }
+        }
+        Action::PoolMode(mode) => {
+            ui.pool_mode = mode.min(1);
+            ui.pool_form_members.clear();
+            ui.pool_form_confirm.clear();
+        }
+        Action::PoolToggleDisk(name) => {
+            if ui.pool_mode == 1 {
+                if ui.pool_form_members == [name.clone()] {
+                    ui.pool_form_members.clear();
+                } else {
+                    ui.pool_form_members = vec![name];
+                }
+            } else if let Some(pos) = ui.pool_form_members.iter().position(|m| m == &name) {
+                ui.pool_form_members.remove(pos);
+            } else {
+                ui.pool_form_members.push(name);
+            }
+        }
+        Action::PoolKindCycle => {
+            ui.pool_form_kind = if ui.pool_form_kind == "mirror" {
+                "single".into()
+            } else {
+                "mirror".into()
+            };
+        }
+        Action::AskPoolCreate => match pool_create_def(ui) {
+            Ok(_) => ui.confirm = Some(Confirm::PoolCreate),
+            Err(e) => {
+                ui.v013_result = e.clone();
+                ui.set_message(e);
+            }
+        },
+        Action::AskPoolAdd => match pool_add_target(ui) {
+            Ok(_) => ui.confirm = Some(Confirm::PoolAdd),
+            Err(e) => {
+                ui.v013_result = e.clone();
+                ui.set_message(e);
+            }
+        },
+        Action::FormFocus(field) => ui.form_edit = Some(field),
+        Action::ListScroll(kind, delta) => {
+            let slot = match kind {
+                0 => &mut ui.pool_scroll,
+                1 => &mut ui.cand_scroll,
+                2 => &mut ui.peer_scroll,
+                _ => &mut ui.replica_scroll,
+            };
+            if delta > 0 {
+                *slot = slot.saturating_add(delta as usize);
+            } else {
+                *slot = slot.saturating_sub((-delta) as usize);
+            }
+        }
+        Action::PeerSubTab(tab) => {
+            ui.peer_subtab = tab.min(1);
+            ui.form_edit = None;
+        }
+        Action::PeerSelect(id) => {
+            ui.peer_selected = Some(id.clone());
+            if let Some(peer) = crate::settings::get()
+                .peers
+                .into_iter()
+                .find(|p| p.id == id)
+            {
+                ui.peer_form_id = peer.id;
+                ui.peer_form_name = peer.name;
+                ui.peer_form_address = peer.address;
+                // Token is never shown back; re-enter to update.
+                ui.peer_form_token.clear();
+            }
+        }
+        Action::PeerCycle(delta) => {
+            let peers = crate::settings::get().peers;
+            if peers.is_empty() {
+                ui.set_message("ピアが未登録です（左のタブで登録）");
+            } else {
+                let cur = ui
+                    .peer_selected
+                    .as_deref()
+                    .and_then(|id| peers.iter().position(|p| p.id == id))
+                    .unwrap_or(usize::MAX);
+                let next = if cur == usize::MAX {
+                    0
+                } else if delta >= 0 {
+                    (cur + 1) % peers.len()
+                } else {
+                    (cur + peers.len() - 1) % peers.len()
+                };
+                ui.peer_selected = Some(peers[next].id.clone());
+            }
+        }
+        Action::PeerCheck => {
+            if let Some(peer_id) = ui.peer_selected.clone() {
+                spawn_v013(ui, "ピア接続確認", move || {
+                    let peer = match crate::migrate::find_peer(&peer_id) {
+                        Some(peer) => peer,
+                        None => return format!("ピア {peer_id} が登録されていません"),
+                    };
+                    match crate::migrate::peer_status(&peer) {
+                        Ok(st) => {
+                            let compat = crate::migrate::version_compatible(
+                                crate::state::VERSION,
+                                &st.version,
+                            );
+                            format!(
+                                "ピア「{}」接続OK: {} YadoOS v{}（{}）空き {} / {}、VM {}台、証明書 {}{}",
+                                peer.name,
+                                if st.hostname.is_empty() {
+                                    "-"
+                                } else {
+                                    &st.hostname
+                                },
+                                if st.version.is_empty() {
+                                    "不明"
+                                } else {
+                                    &st.version
+                                },
+                                if st.accel.is_empty() { "-" } else { &st.accel },
+                                crate::vm::fmt_bytes(st.data_free_bytes),
+                                crate::vm::fmt_bytes(st.data_total_bytes),
+                                st.vms.len(),
+                                st.cert_fingerprint,
+                                if compat {
+                                    ""
+                                } else {
+                                    " ※バージョン互換なし（移行/複製は拒否されます）"
+                                }
+                            )
+                        }
+                        Err(e) => format!("ピア「{}」接続確認に失敗しました: {e}", peer.name),
+                    }
+                });
+            } else {
+                ui.set_message("ピアを選択してください");
+            }
+        }
+        Action::AskDeletePeer => {
+            if let Some(id) = ui.peer_selected.clone() {
+                ui.confirm = Some(Confirm::DeletePeer(id));
+            }
+        }
+        Action::PeerRegister => register_peer(ui),
+        Action::PeerVmCycle(delta) => {
+            let ids: Vec<u32> = snap.statuses.iter().map(|s| s.def.id).collect();
+            if ids.is_empty() {
+                ui.set_message("VMがありません");
+            } else {
+                let cur = ui
+                    .selected
+                    .and_then(|id| ids.iter().position(|i| *i == id))
+                    .unwrap_or(usize::MAX);
+                let next = if cur == usize::MAX {
+                    0
+                } else if delta >= 0 {
+                    (cur + 1) % ids.len()
+                } else {
+                    (cur + ids.len() - 1) % ids.len()
+                };
+                ui.selected = Some(ids[next]);
+                ui.snap_cache = None;
+                ui.snap_selected = None;
+            }
+        }
+        Action::AskStartMigration => match (ui.selected, ui.peer_selected.clone()) {
+            (Some(vm_id), Some(peer_id)) => {
+                let errors = snap
+                    .status_of(vm_id)
+                    .map(|s| crate::migrate::migration_compat_errors(&s.def, s.running))
+                    .unwrap_or_else(|| vec![format!("VM {vm_id} がありません")]);
+                if errors.is_empty() {
+                    ui.confirm = Some(Confirm::StartMigration(vm_id, peer_id));
+                } else {
+                    let msg = errors.join(" / ");
+                    ui.v013_result = msg.clone();
+                    ui.set_message(msg);
+                }
+            }
+            _ => ui.set_message("対象VMとピアを選択してください"),
+        },
+        Action::MigrationCancel => match crate::migrate::cancel_migration() {
+            Ok(msg) => {
+                ui.v013_result = msg.clone();
+                ui.set_message(msg);
+            }
+            Err(e) => {
+                ui.v013_result = e.clone();
+                ui.set_message(e);
+            }
+        },
+        Action::ReplicaNow => match (ui.selected, ui.peer_selected.clone()) {
+            (Some(vm_id), Some(peer_id)) => {
+                spawn_v013(ui, "レプリケーション", move || {
+                    match crate::migrate::replicate_now(vm_id, &peer_id) {
+                        Ok(msg) => msg,
+                        Err(e) => format!("レプリケーションに失敗しました: {e}"),
+                    }
+                });
+            }
+            _ => ui.set_message("対象VMとピアを選択してください"),
+        },
+        Action::ReplicaIntervalCycle => {
+            const INTERVALS: [u32; 7] = [1, 3, 6, 12, 24, 72, 168];
+            let pos = INTERVALS
+                .iter()
+                .position(|h| *h == ui.replica_interval_hours)
+                .unwrap_or(4);
+            ui.replica_interval_hours = INTERVALS[(pos + 1) % INTERVALS.len()];
+        }
+        Action::ReplicaAdd => match (ui.selected, ui.peer_selected.clone()) {
+            (Some(vm_id), Some(peer_id)) => {
+                if crate::migrate::find_peer(&peer_id).is_none() {
+                    ui.set_message(format!("ピア {peer_id} が登録されていません"));
+                } else {
+                    let interval = ui.replica_interval_hours;
+                    let result = update_host_gui(|host| {
+                        if let Some(slot) = host
+                            .replicas
+                            .iter_mut()
+                            .find(|r| r.vm_id == vm_id && r.peer_id == peer_id)
+                        {
+                            slot.interval_hours = interval;
+                        } else {
+                            if host.replicas.len() >= 64 {
+                                return Err("レプリケーションは64件までです".into());
+                            }
+                            host.replicas.push(crate::migrate::ReplicaDef {
+                                vm_id,
+                                peer_id: peer_id.clone(),
+                                interval_hours: interval,
+                                last_ok: 0,
+                                last_error: String::new(),
+                            });
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Ok(()) => {
+                            ui.replica_selected = Some((vm_id, peer_id.clone()));
+                            let msg = format!(
+                                "VM {vm_id} → {peer_id} の定期複製（{interval}時間ごと）を保存しました"
+                            );
+                            ui.v013_result = msg.clone();
+                            ui.set_message(msg);
+                        }
+                        Err(e) => ui.set_message(e),
+                    }
+                }
+            }
+            _ => ui.set_message("対象VMとピアを選択してください"),
+        },
+        Action::ReplicaSelect(vm_id, peer_id) => {
+            ui.replica_selected = Some((vm_id, peer_id));
+        }
+        Action::ReplicaDelete => {
+            if let Some((vm_id, peer_id)) = ui.replica_selected.clone() {
+                let result = update_host_gui(|host| {
+                    host.replicas
+                        .retain(|r| !(r.vm_id == vm_id && r.peer_id == peer_id));
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => {
+                        ui.replica_selected = None;
+                        let msg = format!("VM {vm_id} → {peer_id} の定期複製を削除しました");
+                        ui.v013_result = msg.clone();
+                        ui.set_message(msg);
+                    }
+                    Err(e) => ui.set_message(e),
+                }
+            }
+        }
+        Action::AskClearMigrated => {
+            if let Some(id) = ui.selected {
+                ui.confirm = Some(Confirm::ClearMigrated(id));
             }
         }
         Action::VirtioDownload => {
@@ -9243,9 +12856,7 @@ pub fn run() -> io::Result<()> {
         // fixed 20ms poll woke 50x/s even when fully idle.
         let wait_ms = if dirty || mouse_down {
             8
-        } else if ui.meters_on
-            && last_meters_change.elapsed() < Duration::from_millis(1200)
-        {
+        } else if ui.meters_on && last_meters_change.elapsed() < Duration::from_millis(1200) {
             66
         } else {
             // Needles settled: wake 4x/s for clock/snapshot only.
@@ -9265,9 +12876,7 @@ pub fn run() -> io::Result<()> {
             // While an editor save runs, drain clicks/keys/wheel
             // instead of replaying them afterwards; mouse move
             // still tracks.
-            if ui.edit_busy
-                && !matches!(ev, Input::MouseRel(..) | Input::MouseAbs(..))
-            {
+            if ui.edit_busy && !matches!(ev, Input::MouseRel(..) | Input::MouseAbs(..)) {
                 continue;
             }
             match ev {
@@ -9569,6 +13178,13 @@ pub fn run() -> io::Result<()> {
                         }
                         continue;
                     }
+                    if let Some(field) = ui.form_edit {
+                        if ui.focused() == Some(field.app()) {
+                            form_key(&mut ui, code);
+                            continue;
+                        }
+                        ui.form_edit = None;
+                    }
                     match ui.focused() {
                         Some(App::Settings) => editor_key(&mut ui, &snap, code),
                         Some(App::Installer) => match code {
@@ -9692,6 +13308,38 @@ pub fn run() -> io::Result<()> {
             dirty = true;
         }
 
+        // v0.12.0 operations worker results (diag/notify/ext backup).
+        while let Ok(msg) = ui.ops2_rx.try_recv() {
+            ui.ops2_busy = false;
+            ui.ops2_result = msg.clone();
+            ui.ops2_cache = None;
+            ui.set_message(msg);
+            dirty = true;
+        }
+
+        // v0.13.0 worker results (pools / peer check / replica).
+        while let Ok(msg) = ui.v013_rx.try_recv() {
+            match msg {
+                V013Msg::Done(msg) => {
+                    ui.v013_busy = false;
+                    ui.v013_result = msg.clone();
+                    // Pool membership / mount state may have
+                    // changed; refetch in the background.
+                    ui.pool_cache = None;
+                    ui.set_message(msg);
+                }
+                V013Msg::Pools(statuses, candidates) => {
+                    ui.pool_loading = false;
+                    ui.pool_cache = Some(PoolCache {
+                        statuses,
+                        candidates,
+                        at: Instant::now(),
+                    });
+                }
+            }
+            dirty = true;
+        }
+
         // Console screenshot worker results.
         while let Ok(shot) = ui.console_rx.try_recv() {
             ui.console_pending = false;
@@ -9800,6 +13448,16 @@ pub fn run() -> io::Result<()> {
             }
             if !ui.message.is_empty() && ui.message_at.elapsed() >= Duration::from_secs(8) {
                 ui.message.clear();
+                dirty = true;
+            }
+            if (ui.is_open(App::Storage) && ui.storage_tab == 1)
+                || (ui.is_open(App::Backup) && ui.ops_tab == 8)
+                || ui.v013_busy
+                || crate::migrate::job_status()
+                    .map(|j| j.is_active())
+                    .unwrap_or(false)
+                || crate::migrate::replica_running()
+            {
                 dirty = true;
             }
         }
@@ -10011,7 +13669,11 @@ mod tests {
             assert!((620..=1200).contains(&lh), "{fw}x{fh} logical {lw}x{lh}");
             assert!(lw >= 850, "{fw}x{fh} logical {lw}x{lh}");
             if fh <= 720 {
-                assert!(ui_scale(fw, fh) >= 0.7, "{fw}x{fh} scale {}", ui_scale(fw, fh));
+                assert!(
+                    ui_scale(fw, fh) >= 0.7,
+                    "{fw}x{fh} scale {}",
+                    ui_scale(fw, fh)
+                );
             }
             let (mx, my, mw, mh) = meters_rect((lw, lh)).expect("gauges visible");
             assert!(mx >= 0 && mx + mw <= lw, "{fw}x{fh} meters x");
@@ -10042,7 +13704,10 @@ mod tests {
         assert!(r.0 >= 0 && r.0 + r.2 <= 640, "{r:?}");
         assert!(r.1 >= 0 && r.1 + r.3 <= 480 - TASKBAR_H, "{r:?}");
         let (menu, item_h) = start_menu_rect((640, 480));
-        assert!(menu.1 >= 0 && menu.1 + menu.3 <= 480 - TASKBAR_H, "{menu:?}");
+        assert!(
+            menu.1 >= 0 && menu.1 + menu.3 <= 480 - TASKBAR_H,
+            "{menu:?}"
+        );
         assert!(item_h >= 24);
         let (menu, _) = start_menu_rect((800, 600));
         assert!(menu.1 + menu.3 <= 600 - TASKBAR_H);
@@ -10057,13 +13722,18 @@ mod tests {
         assert_eq!(step(262144, 1, 256, 64, 262144), 262144);
         // BMP top-down (negative height).
         let mut bmp = vec![0u8; 54 + 8];
-        bmp[0] = b'B'; bmp[1] = b'M';
+        bmp[0] = b'B';
+        bmp[1] = b'M';
         bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
         bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
         bmp[22..26].copy_from_slice(&(-2i32).to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-        bmp[54] = 30; bmp[55] = 20; bmp[56] = 10; // top row BGR
-        bmp[58] = 3; bmp[59] = 2; bmp[60] = 1; // bottom row
+        bmp[54] = 30;
+        bmp[55] = 20;
+        bmp[56] = 10; // top row BGR
+        bmp[58] = 3;
+        bmp[59] = 2;
+        bmp[60] = 1; // bottom row
         let (w, h, px) = decode_bmp(&bmp).unwrap();
         assert_eq!((w, h), (1, 2));
         assert_eq!(px[0], 0x0a141e);
@@ -10132,7 +13802,11 @@ mod tests {
             };
             (fb, buf)
         }
-        for (scale, fw, fh) in [(1.0f32, 160usize, 120usize), (0.75, 120, 90), (1.2, 192, 144)] {
+        for (scale, fw, fh) in [
+            (1.0f32, 160usize, 120usize),
+            (0.75, 120, 90),
+            (1.2, 192, 144),
+        ] {
             let (lw, lh) = (160usize, 120usize);
             let mut canvas = Canvas::new(lw, lh);
             for y in 0..lh {
@@ -10282,6 +13956,11 @@ mod tests {
                 "外部VNCを許可 (LAN)",
                 "外部VNCの待ち受け",
                 "外部VNCパスワード (4-8文字)",
+                "ストレージプール",
+                "SPICEコンソール",
+                "外部SPICEを許可 (LAN)",
+                "SPICEパスワード (8-32文字)",
+                "移行済みマーク",
                 "サウンド",
                 "USB",
                 "RTC",
@@ -10315,6 +13994,9 @@ mod tests {
                 "起動順",
                 "ブートメニュー",
                 "ブート遅延",
+                "Secure Boot",
+                "TPM",
+                "FWルール追加",
                 "自動起動",
                 "自動起動順序",
                 "自動起動遅延",
@@ -10357,6 +14039,16 @@ mod tests {
     }
 
     #[test]
+    fn wrap_px_wraps_japanese_by_width() {
+        let lines = wrap_px("あいうえおかきくけこ", 48, 4);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|l| text_width(l, 1) <= 48));
+        assert_eq!(wrap_px("短い", 400, 2), ["短い"]);
+        assert_eq!(wrap_px("a\nb", 400, 4), ["a", "b"]);
+        assert!(wrap_px(&"あ".repeat(100), 48, 2).len() <= 2);
+    }
+
+    #[test]
     fn cycle_wraps_and_recovers_unknown() {
         assert_eq!(cycle(&FIRMWARES, "bios", 1), "uefi");
         assert_eq!(cycle(&FIRMWARES, "bios", -1), "uefi");
@@ -10394,5 +14086,31 @@ mod tests {
         let back = parse_windows("nonsense\nlog=10,10,10,10,0,0\n", (1280, 800));
         assert_eq!(back.len(), 1);
         assert!(back[0].rect.2 >= 420 && back[0].rect.3 >= 300);
+    }
+
+    #[test]
+    fn v013_pool_form_and_labels() {
+        assert!(VIDEO_MODELS.contains(&"qxl"));
+        assert!(FormField::PeerToken.masked());
+        assert!(!FormField::PoolConfirm.masked());
+        assert_eq!(FormField::PeerToken.next(), FormField::PeerId);
+        assert_eq!(migration_phase_label("migrating"), "転送中");
+        let mut ui = Ui::new((1280, 800), (1280, 800), 1.0);
+        ui.pool_form_id = "gui-test-pool".into();
+        ui.pool_form_members = vec!["sdz".into()];
+        // Typed confirmation must match exactly.
+        ui.pool_form_confirm = "FORMAT other".into();
+        assert!(pool_create_def(&ui).is_err());
+        ui.pool_form_confirm = "FORMAT gui-test-pool".into();
+        let def = pool_create_def(&ui).unwrap();
+        assert_eq!(def.name, "gui-test-pool");
+        assert_eq!(def.kind, "single");
+        // Mirror needs two disks.
+        ui.pool_form_kind = "mirror".into();
+        assert!(pool_create_def(&ui).is_err());
+        ui.pool_form_members.push("sdy".into());
+        assert!(pool_create_def(&ui).is_ok());
+        // Add-device needs a selected extra pool + one disk.
+        assert!(pool_add_target(&ui).is_err());
     }
 }

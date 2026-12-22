@@ -1,0 +1,94 @@
+setup progress: セットアップ進捗（必須 2/6、33%）
+diag bundle: yadoos-diag-1797874129.zip 6039 bytes
+  summary.txt 807
+  kvm.txt 1741
+  network.txt 226
+  vms.txt 24
+  health.txt 143
+  backups.txt 57
+  accounts.txt 43
+  config-masked.conf 950
+  log.txt 1154
+webhook payload: {"source":"yadoos","hostname":"yadoos","version":"0.12.0","event":"test","level":"info","title":"YadoOS テスト通知","message":"通知設定のテスト送信です。これが届いていれば設定は正しく動いています。","unix":1797874132,"time_jst":"2026-12-22 02:28:52"}
+history samples: 1 last={'t': 1797874184, 'cpu': 17.3, 'mem': 38.6, 'data': 5.6, 'load': 49.31, 'temp': None, 'running': 0, 'total': 0, 'rx': 139215, 'tx': 455618}
+fw save: VM 201 のファイアウォールルール1件を保存しました。VMファイアウォールは変更なし 警告: VM 201 のNICは全てNAT（ユーザーモード）のため、ファイアウォールは適用されません。ブリッジ接続に変更してください
+msx screen: v0120-msx-cbios.png 544x466 colors=2
+pc98 screen: v0120-pc98-dosbox.png 1280x800 colors=9
+x68000 no-ROM error: X68000のシステムROMが未設定です。X68000のROMセットzip（cgrom.dat＋iplromxv.dat、またはcgrom.dat＋iplrom.dat）をアップロードしてください。IPL-ROMはシャープ無償公開版が使えますが、CG-ROMは著作権物のため同梱していません
+secboot screen: v0120-secboot-tpm.png 640x480 colors=2
+NVRAM: あり（変数6件 / PK あり / KEK あり / db あり / dbx あり / SecureBootEnable 有効）
+TPM: tpm2-tis / 状態: あり（TPMの同一性として保持） / swtpm: あり
+--- serial tail ---
+ role=admin POST /host/diag
+[net] VMファイアウォール（nftables）適用失敗: 拒否ルール0件（既定は全許可）
+[vmfw] 適用失敗: VMファイアウォールの適用に失敗しました（nftables）。VM自体は従来通り通信できます
+[net] 管理面ファイアウォール（nftables）適用: 4 ルール（管理ポートは管理用NIC以外から遮断）
+[diag] 診断バンドルを生成しました: yadoos-diag-1797874129.zip（6039 B）
+[ops] 診断バンドル生成が完了しました
+[vmfw] VMファイアウォールを適用しました（拒否ルール0件）
+[net] VMファイアウォール（nftables）適用失敗: 拒否ルール0件（既定は全許可）
+[vmfw] 適用失敗: VMファイアウォールの適用に失敗しました（nftables）。VM自体は従来通り通信できます
+[vmfw] VMファイアウォールを適用しました（拒否ルール0件）
+[audit] user=(PIN) role=admin POST /host/notify/test
+[notify] test webhook: 送信成功 (HTTP 200（http://10.0.2.2）)
+[ops] 通知テスト送信が完了しました
+[gui] frame avg 17.4ms max 215.9ms 175 frames/15s (1280x800 scale 1.00) rss 18MiB
+[gui] frame avg 18.4ms max 864.7ms 163 frames/15s (1280x800 scale 1.00) rss 18MiB
+[gui] frame avg 14.0ms max 62.1ms 171 frames/15s (1280x800 scale 1.00) rss 18MiB
+[audit] user=(PIN) role=admin POST /vm/create
+[vm] VM 201 fw-guest created
+[gui] frame avg 19.6ms max 873.5ms 152 frames/15s (1280x800 scale 1.00) rss 18MiB
+[audit] user=(PIN) role=admin POST /vm/firewall
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 201 fw-guest starting (accel=tcg, 1 vCPU, 128 MiB)
+[gui] frame avg 19.3ms max 137.9ms 169 frames/15s (1280x800 scale 1.00) rss 18MiB
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 201 QEMU exited (exit code 0)
+[audit] user=(PIN) role=admin POST /vm/create
+[vm] VM 202 msx-evidence created
+[audit] user=(PIN) role=admin POST /vm/create
+[vm] VM 203 pc98-evidence created
+[audit] user=(PIN) role=admin POST /vm/create
+[vm] VM 204 x68000-evidence created
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 202 msx-evidence starting MSX2（MAME nms8250 / C-BIOS同梱） (MAME nms8250, 1 MiB)
+[gui] frame avg 19.1ms max 161.0ms 177 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 32.2ms max 1239.7ms 117 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 23.0ms max 143.2ms 89 frames/15s (1280x800 scale 1.00) rss 19MiB
+[audit] user=(PIN) role=admin POST /vm/action
+[gui] frame avg 20.2ms max 488.4ms 155 frames/15s (1280x800 scale 1.00) rss 19MiB
+[vm] VM 202 QEMU exited (exit code 0): fcb40413e7d373f0f2dbdc815ce18746ddf3684)
+v1.08.ic117 WRONG CHECKSUMS:
+    EXPECTED: CRC(61f6fcd3) SHA1(dab3e6f36843392665b71b04178aadd8762c6589)
+       FOUND: CRC(aa168a28) SHA1(5b496df8bd55c563aed1b4ae163271afa76db367)
+WARNING: the machine might not run correctly.
+Average speed: 47.68% (15 seconds)
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 203 pc98-evidence starting PC-98 (DOSBox-X, 16 MiB, display :303)
+[gui] frame avg 19.9ms max 169.5ms 153 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 21.9ms max 139.4ms 149 frames/15s (1280x800 scale 1.00) rss 22MiB
+[gui] frame avg 17.5ms max 78.6ms 164 frames/15s (1280x800 scale 1.00) rss 22MiB
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 203 QEMU exited (exit code 0): 
+LOG: EMS page frame at 0xd000-0xdfff
+LOG: COMMAND.COM env size:             720 bytes
+LOG: COMMAND.COM main body (PSP):      0x0801 sz=0x009a
+LOG: COMMAND.COM environment block:    0x089c sz=0x002d
+LOG: COMMAND.COM stack:                0x081b
+LOG: Codepage set to 932
+LOG: Unknown partition type ''
+[audit] user=(PIN) role=admin POST /vm/action
+[audit] user=(PIN) role=admin POST /vm/create
+[vm] VM 205 secboot-guest created
+[gui] frame avg 18.3ms max 111.6ms 160 frames/15s (1280x800 scale 1.00) rss 19MiB
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 205 secboot-guest starting (accel=tcg, 1 vCPU, 2048 MiB)
+[gui] frame avg 17.7ms max 109.1ms 152 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 29.6ms max 1702.5ms 145 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 16.6ms max 98.6ms 175 frames/15s (1280x800 scale 1.00) rss 19MiB
+[gui] frame avg 24.0ms max 1131.8ms 167 frames/16s (1280x800 scale 1.00) rss 20MiB
+[audit] user=(PIN) role=admin POST /vm/action
+[vm] VM 205 QEMU exited (exit code 0)
+[audit] user=(PIN) role=admin POST /host/power
+[web] host shutdown requested; stopping VMs first
+[  296.075898] reboot: Power down

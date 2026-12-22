@@ -31,7 +31,7 @@ Client, check, csrf_of, find_qemu, flash_of, wait_for = (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.11.0"
+VERSION = "0.13.0"
 
 
 def xorriso_cmd():
@@ -198,12 +198,16 @@ def main():
         check("installer starts with confirmation", ok, msg)
 
         def done():
+            # NB: the v0.13.0 setup card contains the static text
+            # "インストール完了後、..." -- match the installer
+            # stage/message, not that substring.
             _s, _h, page = client.get("/host")
-            return page if ("インストール完了" in page or "インストール失敗" in page) else None
+            return page if ("インストールが完了しました" in page
+                            or "インストール失敗" in page) else None
 
         page = wait_for(done, 600, "install completion")
         check("install from ISO completes",
-              bool(page) and "インストール完了" in page)
+              bool(page) and "インストールが完了しました" in page)
         shutdown(proc, client, "shutdown after ISO install")
     finally:
         if proc.poll() is None:

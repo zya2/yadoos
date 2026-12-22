@@ -45,7 +45,7 @@ YadoOS の答えは単純で、**稼働中の OS を書き換えない**こと�
 
 設計の詳細は [docs/DESIGN.md](docs/DESIGN.md)。
 
-## できること（v0.9.0）
+## できること（v0.13.0）
 
 - **VM 管理（Web GUI）**: 落ち着いたエンタープライズ風の管理画面
   （ダークスレートのヘッダー、左ナビゲーター、データグリッド）。
@@ -62,8 +62,8 @@ YadoOS の答えは単純で、**稼働中の OS を書き換えない**こと�
   CD/DVD 最大 2 台（ISO/.img 装着）、
   ネットワーク最大 4 枚（virtio/e1000/rtl8139、MAC 自動/手動、
   接続 on/off、NIC ごとのポート転送）、
-  ビデオ（std/virtio/cirrus/なし、VRAM、VNC on/off。
-  QXL は SPICE/EGL/Mesa 一式が前提のため非対応）、
+  ビデオ（std/virtio/cirrus/QXL/なし、VRAM、VNC on/off。
+  QXLはSPICE向け、x86_64/i386のみ）、
   サウンド（なし/HDA/AC97）、USB（なし/UHCI/EHCI/xHCI）、
   RTC（UTC/localtime）、HPET、ファームウェア BIOS/UEFI、
   起動順（フロッピー起動含む）、ブートメニュー、ブート遅延、
@@ -353,13 +353,104 @@ YadoOS の答えは単純で、**稼働中の OS を書き換えない**こと�
   自体はインストール先から除外される。
 
 
-## ゲスト多アーキテクチャ（v0.11.0、全28種）
+- **実機運用セット**（v0.12.0）: ダッシュボード／ホスト画面に
+  セットアップ進捗（必須項目の完了数と次の一手へのリンク。
+  KVMが使えない場合は原因別の有効化ガイド。TCGで運用する
+  場合は確認済みにできる）。診断バンドル生成（ホスト情報・
+  設定・ログ・VM一覧をzip化。パスワード／トークン／Webhook
+  URL等の秘密情報はマスク、IP/MACマスクも選択可）で不具合
+  報告にそのまま添付できる。
+- **外部バックアップ＋通知**（v0.12.0）: バックアップ
+  アーカイブをUSB等のブロックデバイス（自動マウント→
+  SHA-256検証コピー→世代整理→アンマウント、ext4/exFAT/
+  NTFS/FAT32）またはマウント済みフォルダへコピー。バック
+  アップ作成後の自動コピー、定期バックアップとの連携、
+  設定バックアップ同梱に対応。NFS/SMBはカーネルモジュール
+  が無いため未対応（マウント済みフォルダ方式で代替）。
+  通知はWebhook（汎用JSON／Discord／Slack形式、認証ヘッダ
+  対応）とSMTPメール（STARTTLS／暗黙TLS、平文ではパス
+  ワード送信不可）。イベント種別・最低レベル・クールダウン
+  で絞り込み、保存してテスト送信で実経路を確認できる。
+  Webhook URL・認証ヘッダ・SMTPパスワードは画面に再表示
+  されず、設定エクスポート／診断バンドルからも除去される。
+- **リソース履歴グラフ**（v0.12.0）: ホストCPU・メモリ・
+  データ容量・負荷・温度・ネットワークIOとVM別CPU/RSSを
+  定期記録（間隔10〜3600秒、保持1〜90日。直近24時間は全
+  サンプル、それ以前は10分平均に圧縮）。Web GUI
+  「リソース履歴」で1時間〜30日のグラフ表示、JSONは
+  `GET /api/history?range=24h`（1h/6h/24h/7d/30d/all、
+  from/to指定も可）。
+- **VMファイアウォール**（v0.12.0）: VMごとに最大64ルール
+  （方向／拒否・許可例外／プロトコル／送信元・宛先CIDR／
+  宛先ポート／メモ）。既定は全許可で書いたルールだけが
+  上から順に適用される。保存で即時適用（稼働中でも再起動
+  不要、nftables）。適用はブリッジNICのみ（NAT=user-mode
+  通信はホストのnftablesを通らないため、画面で警告する）。
+- **Secure Boot / TPM**（v0.12.0、x86_64/i386ゲスト）:
+  VM設定でSecure Boot有効化（q35＋SMM、Microsoftキー
+  登録済みNVRAMを自動作成）とTPM 2.0（TIS/CRB）／
+  TPM 1.2（swtpmでエミュレーション）を選択できる。
+  WindowsプリセットはSecure Boot＋TPM 2.0有効が既定。
+  NVRAMの変数数／PK・KEK・db・dbx／SecureBootEnableと
+  TPM状態の有無をVM画面で確認でき、停止中のみRESET確認
+  付きでリセット可能。TPM状態はVMフォルダに保存され
+  バックアップに含まれる（クローン復元では継承しない）。
+  なおこれはゲスト側の話で、YadoOSホスト自体の起動は
+  従来どおりSecure Bootオフが前提。
+- **レトロ機追加**（v0.12.0）: PC-98／X68000／MSXが
+  ゲスト31種に加わった。詳細は下の「レトロ機」節。
+- **ストレージプール**（v0.13.0）: 追加ディスクをbtrfs
+  プール（単体／ミラーraid1）として登録し、VMごとに配置
+  プールを選べる。既存データパーティションは既定プール
+  として従来互換。単体プールはディスク追加で容量拡張、
+  ミラーは追加後にraid1へ再配置（balance）。作成・追加は
+  対象ディスク明示＋`FORMAT <プールID>`確認必須で、起動
+  ディスク・既存データ（YADOESP/YADODATA）・マウント中・
+  swap使用中は拒否する。プール定義は宣言的設定
+  （`pools=`）に保存され、VM自前ディスク実体はプール側に
+  置いてVMフォルダからリンクする。バックアップはプール
+  上のディスクも含めて取得し、復元は復元先VMの配置
+  プールに従う。設定だけ別ホストへ移してもプール
+  ディスク自体は付いてこない。
+- **ライブマイグレーション／レプリケーション**
+  （v0.13.0）: 別YadoOSホストをピア登録（アドレス＋
+  相手のrw APIトークン、HTTPS、自己署名証明書は初回
+  フィンガープリント固定）すると、稼働中VMを止めずに
+  移せる。共有ストレージ不要でディスク転送込み
+  （QMP migrate blk=true）。移行前チェック（互換性・
+  相手のメモリ/空き容量・同一ID稼働）で理由付き拒否、
+  進捗表示、失敗時は元VM継続（ロールバック）。成功
+  すると元VMは移行済みマーク付きで停止し二重起動を
+  防ぐ。x86_64/i386のみで、PCI/USBパススルー・TPM・
+  Secure Boot・レトロ機等は理由付きで不可。
+  レプリケーションはバックアップを相手へ送って停止
+  状態の複製を保持（定期実行可）。障害時は相手側で
+  手動起動する（元VMが止まっている確認が必要で、
+  両方起動するとディスクが壊れる）。移行ストリーム
+  自体は平文のため管理LAN内のみ。ピアトークンは
+  設定エクスポート・診断バンドルから除去/マスクされる。
+- **SPICEコンソール**（v0.13.0、x86_64/i386）: QXL
+  ビデオ＋SPICEサーバー。既定はlocalhostのみで、Web
+  GUIの認証済み画面から同梱spice-html5（LGPLv3+）で
+  接続する。ゲストにspice-vdagentがあればクリップ
+  ボード共有・解像度同期、音声出力先「なし」時は
+  SPICE音声再生（Opus）。USBリダイレクトとマイクは
+  ブラウザ版では使えない（USBリダイレクト用デバイスは
+  用意するので外部クライアントでは使える）。外部公開は
+  VMごと明示オプトイン＋専用パスワード（既定OFF）で、
+  virt-viewer等から直接接続できるが平文セッションの
+  ため管理LAN内のみ。本体GUIのコンソールは従来どおり
+  VNC（本体はフレームバッファ直描画でSPICEクライアント
+  描画基盤を持たず、同一画面はVNCで操作できるため）。
+  閲覧のみロールはSPICE不可（読み取り専用が無いため）。
+
+## ゲスト多アーキテクチャ（v0.13.0、全31種）
 
 VM作成ウィザード／詳細設定（Web・本体GUI）でゲスト
-アーキテクチャを選べる。FM TOWNS以外はQEMUで、x86_64以外は
+アーキテクチャを選べる。FM TOWNS／X68000／MSXは同梱MAME、PC-98は同梱DOSBox-X、
+それ以外はQEMUで、x86_64以外は
 **TCGエミュレーション**（実機の概ね1/5〜1/20速度。保存・検証・
-旧OS起動用で、常用サーバー用途ではない）。FM TOWNSは
-QEMUに機種が無いため同梱MAME（fmtownsドライバ）で実行する。アーキを選ぶと
+旧OS起動用で、常用サーバー用途ではない）。アーキを選ぶと
 マシンタイプ／CPU／ファームウェア／ディスクバス／NIC／
 ビデオへプリセットが適用され、不適合な設定（x86用CPU
 モデル、UEFI非対応アーキへのUEFI、PCIパススルー等）は
@@ -395,6 +486,9 @@ QEMUに機種が無いため同梱MAME（fmtownsドライバ）で実行する�
 | hexagon | virt | 直接起動等 | なし | なし | なし（シリアル） |
 | or1k | virt | 直接起動等 | virtio | virtio | virtio-gpu |
 | fmtowns | FM TOWNS（MAME） | システムROM（持ち込み） | SCSI HDD（FMT-121、.hd） | なし | 内蔵（800x440等） |
+| pc98 | PC-98（DOSBox-X pc98） | 内蔵BIOS（ROM任意） | HDI/NHD等 | なし | 内蔵（640x400等） |
+| x68000 | X68000（MAME x68kxvi/x68000） | IPL/CG-ROM（持ち込み） | SCSI/SASI HDD | なし | 内蔵 |
+| msx | MSX2（MAME nms8250） | C-BIOS同梱（実BIOS持ち込み可） | FDD/カートリッジ | なし | 内蔵 |
 
 m68kのQuadra 800（q800）はMac ROM（著作権物）が必要なため
 同梱せず、ROM不要のvirtマシンを採用した。
@@ -520,11 +614,48 @@ RFB化して通常のVNCポートで配信する）。
   互換ROM FreeTOWNSでの画面表示まで実証済み
   （docs/fmtowns-freetowns.png）。
 
+### レトロ機 PC-98 / X68000 / MSX（v0.12.0）
+
+FM TOWNSと同じく、VM作成のプリセット／アーキテクチャ
+`pc98` / `x68000` / `msx` で作る。画面・キー・マウスは
+既存コンソール（Web GUI／本体GUI／外部VNC）にそのまま
+出る。起動/停止/リセット/一時停止/スクリーンショット/
+キー・テキスト送信対応。内部スナップショットはraw
+メディアのため使えない（理由付き拒否。バックアップを
+使う）。ROM zip・カートリッジはバックアップに含める。
+
+- **PC-98**: DOSBox-X 2026.12.01（Alpine musl/SDL2向けに
+  ソースからビルドして同梱）の `machine=pc98`。内蔵BIOS＋
+  内蔵DOSで**ROMなしで起動**する。FONT.ROM／SOUND.ROM／
+  BIOS.ROM／ITF.ROMは任意の精度向上用で、ROM zipで
+  持ち込める（不足があっても起動可）。フロッピー
+  （.fdi/.d88/.hdm等）2台、HDD（.hdi/.nhd等）、CD-ROM
+  （.iso/.cue等）接続可。N88-BASIC ROMアプリは不可
+  （DOSアプリ専用）。コンソールはXvfb＋x11vnc経由。
+- **X68000**: MAME `x68kxvi`（16MHz/SCSI）優先、IPL V1.0
+  のみのセットは `x68000`（SASI）に自動フォールバック。
+  **システムROMは同梱しない**（著作権物）。ROM zip
+  （`iplromxv.dat` または `iplrom.dat`、`cgrom.dat`、
+  XVI用 `scsiinco.bin` 等）を「イメージ」へアップロード
+  しVM設定で選ぶ。不足ROMは名前を挙げて拒否／案内付き
+  エラーになる。Human68k等のOS・ソフトはディスク
+  イメージ（.xdf/.d88/.hdi等）で持ち込む。
+- **MSX**: MAME `nms8250`（MSX2、FDD＋カートリッジ
+  2スロット）。フリーの互換BIOS **C-BIOS 0.29を同梱**
+  しているため、ROMなしで起動してカートリッジ
+  （.rom/.mx1/.mx2等、VM設定「MSXカートリッジ」で選択）
+  が実行できる。C-BIOSにはMSX-BASICと実用的なディスク
+  BIOSが無いため、BASIC/FDDソフトには実機BIOS ROM zip
+  の持ち込みが必要（持ち込むとそちらを優先）。
+
 ## 構成
 
 - 借り物: Linux カーネル（Alpine `linux-lts`、ドライバと KVM）、
   QEMU 11.1（`qemu-system-*` / `qemu-img`）、MAME 0.285
-  （FM TOWNS用、Alpine edge/testingバイナリ）、systemd-boot の EFI バイナリのみ。
+  （FM TOWNS／X68000／MSX用、Alpine edge/testingバイナリ）、
+  DOSBox-X（PC-98用、ソースビルド）、swtpm（TPM用）、
+  Xvfb＋x11vnc（PC-98コンソール用）、C-BIOS 0.29（MSX用）、
+  systemd-boot の EFI バイナリのみ。
 - 自作: Rust 単一バイナリが PID 1（マウント、モジュール modalias autoload、DHCP）と
   VM マネージャ（QMP ソケット直接制御）、本体 GUI、Web GUI。
 - systemd・libvirt・シェル・DB なし。VM 定義は宣言的テキスト、状態は QMP から取得。
@@ -540,7 +671,7 @@ RFB化して通常のVNCポートで配信する）。
 /data/vms/<VM ID>/nvram.fd      UEFI VM のみ
 /data/templates/<slug>.qcow2
 /data/iso/<file>.iso（.cue/.chd等も）
-/data/roms/<file>.zip        FM TOWNS ROM zip（持ち込み）
+/data/roms/<file>.zip        レトロ機ROM zip（持ち込み）
 /data/floppy/<file>.img      フロッピーイメージ
 /data/backups/               VM/設定バックアップ（.yadobak.tar）
 /data/config-history/        設定履歴（最大50件）
@@ -551,7 +682,7 @@ RFB化して通常のVNCポートで配信する）。
 
 ## 試し方（Windows QEMU スターター）
 
-1. `yadoos-v0.11.0-qemu-windows.zip` を展開する。
+1. `yadoos-v0.13.0-qemu-windows.zip` を展開する。
 2. QEMU が無ければ `winget install -e --id SoftwareFreedomConservancy.QEMU`。
 3. `run-qemu-windows.bat` をダブルクリック（空きポート自動選択、
    エラー時はウィンドウが残る）。
@@ -564,7 +695,7 @@ RFB化して通常のVNCポートで配信する）。
 
 QEMU の中では入れ子仮想化が効かないため、ゲストは TCG エミュレーションで
 遅い。テスト用ゲスト RAM は 256–512 MiB 程度が無難。実機では KVM になる。
-全データは `yadoos-v0.11.0.img` の中に入るので、コピーすればバックアップ、
+全データは `yadoos-v0.13.0.img` の中に入るので、コピーすればバックアップ、
 差し替えればリセット。
 
 ## 実機への導入
@@ -573,10 +704,10 @@ QEMU の中では入れ子仮想化が効かないため、ゲストは TCG エ�
 
 | 配布物 | 用途 |
 |---|---|
-| `yadoos-v0.11.0.iso` | 実機導入用。UEFI/BIOS両対応ライブ/インストーラー |
-| `yadoos-v0.11.0.img` | 永続ディスクイメージ（QEMU / USBへDD書き込みしてそのまま使う） |
-| `yadoos-v0.11.0-qemu-windows.zip` | WindowsでQEMU試用するスターター |
-| `yadoos-v0.11.0-update.zip` | 導入済みYadoOSのA/B更新パッケージ |
+| `yadoos-v0.13.0.iso` | 実機導入用。UEFI/BIOS両対応ライブ/インストーラー |
+| `yadoos-v0.13.0.img` | 永続ディスクイメージ（QEMU / USBへDD書き込みしてそのまま使う） |
+| `yadoos-v0.13.0-qemu-windows.zip` | WindowsでQEMU試用するスターター |
+| `yadoos-v0.13.0-update.zip` | 導入済みYadoOSのA/B更新パッケージ |
 
 ISOはCD/DVDに焼くか、Rufus（**DDモード推奨**。ISOモードでも
 isolinux/BOOTX64.EFIから起動できる構成だが、ハイブリッド構造を
@@ -703,7 +834,9 @@ NVRAM ファームウェアで動く機種が対象。
   ISOの実機起動、実際のRufus/balenaEtcher/Ventoyでの書き込み・起動も
   未検証（QEMUのCD-ROM/USB接続とISO構造検査で確認）。レガシーBIOS
   起動時の画面はファームウェアのフレームバッファ次第で、実GPUでは
-  未検証。Secure Bootには対応しない（オフ必須）。
+  未検証。ホスト起動のSecure Bootには対応しない（オフ必須。
+  ゲスト側Secure Boot/TPMはv0.12.0で対応、実Windows 11での
+  インストール完走は未検証）。
 - ブリッジ接続は入れ子 QEMU 内で検証済み（内部ブリッジ＋DHCP 配布、
   物理 NIC 役の virtio NIC を vmbr0 へ接続してホスト IP 移行・確定・
   削除まで）。実 LAN・実 NIC での確認は実機待ち。
@@ -723,8 +856,11 @@ NVRAM ファームウェアで動く機種が対象。
   してから拡大する）。バックアップ中は対象 VM の起動/編集/削除/
   停止やホスト電源操作・更新・インストールが拒否される
   （競合防止。終わるまで待つ）。
-- クラスタ/HA、LXC 風コンテナ、レプリケーションは当面やらない
-  （単一ホストの堅さ優先）。
+- クラスタ/HA、LXC 風コンテナは当面やらない
+  （単一ホストの堅さ優先）。ライブマイグレーション／
+  レプリケーションはv0.13.0で対応したが、自動フェイル
+  オーバー（HA）は無い。複製の起動は手動で、元VMの
+  停止確認は運用者の責任。
 - Windows スターターのダブルクリック経路は、bat の構文とポート選択ロジックを
   検証済みだが、実 Windows での最終確認は利用者側。
 - A/B 健康判定は init 到達後のみ数えられる（上記の通り）。
@@ -741,6 +877,26 @@ NVRAM ファームウェアで動く機種が対象。
   黙って上書きされない。データディスクが見つからず RAM のみで
   動作する場合は警告＋確認なしに VM を作成できない。
 
+- v0.13.0新機能の未検証: 実機2台でのライブ移行・
+  実ディスクでのプール運用（メンバー故障・degraded）、
+  実SPICEクライアント／ブラウザでのspice-html5実接続、
+  ゲストvdagentのクリップボード・解像度同期・音声、
+  外部SPICE・USBリダイレクト。入れ子QEMU 2台では
+  ミラープール作成・ディスク追加・プール配置VM起動・
+  SPICE認証・ライブ移行・複製起動まで実証済み
+  （docs/v0130-*.png、scripts/test-v0130-evidence.py）。
+- v0.12.0新機能の未検証: 実機、実Windows 11のSecure Boot/
+  TPMインストール完走、X68000/PC-98/MSX実機ROM・実ソフト、
+  実USB外部バックアップ（実デバイスのマウント/取り外し）、
+  実Webhook（Discord/Slack）・実SMTPサーバー、ブリッジ
+  NICでのVMファイアウォール実通信遮断。入れ子QEMU内では
+  セットアップ進捗・診断バンドル生成/ダウンロード・
+  ローカルWebhook受信・履歴JSON・FWルール保存とVM起動・
+  MSX（C-BIOS）/PC-98（DOSBox-X）起動画面・X68000 ROM
+  なしエラー・Secure Boot+TPM VMのUEFI画面とNVRAM/TPM
+  状態まで実証済み（docs/v0120-*.png、scripts/
+  test-v0120-evidence.py）。
+
 ## ビルドとテスト
 
 ```sh
@@ -748,6 +904,9 @@ python3 build.py --zip   # .img＋.iso＋更新パッケージ＋Windowsスタ�
 python3 scripts/test-iso.py         # ISO起動（UEFI/BIOS/USB）＋ISOから導入テスト
 cargo test --offline     # ユニットテスト
 python3 scripts/test-yadoos.py      # QEMU 統合テスト（入れ子TCG、時間がかかる）
+python3 scripts/test-multiarch.py   # 全ゲスト種の起動検証（31件）
+python3 scripts/test-ab-v0120-v0130.py  # A/B更新 v0.12.0→v0.13.0
+python3 scripts/test-v0130-evidence.py  # v0.13.0新機能の実動作証拠（2ホスト）
 python3 scripts/test-installer.py   # インストーラー統合テスト
 python3 scripts/test-multinic.py    # 2NIC単一アクティブ回帰
 python3 scripts/test-nicroles.py    # 3NIC役割分離・自動復旧

@@ -86,6 +86,16 @@ pub struct Settings {
     pub alert_disk_pct: u32,     // data partition usage alert threshold %
     pub alert_temp_c: u32,       // hwmon temperature alert threshold °C
     pub nic_roles: Vec<NicRoleDef>, // per-NIC role by MAC (v0.6.0); absent = both
+    // Operations set (v0.12.0, ops2): notifications, external
+    // backup copy, resource history, setup checklist state.
+    pub notify: crate::ops2::NotifyConfig,
+    pub ext_backup: crate::ops2::ExtBackupConfig,
+    pub history: crate::ops2::HistoryConfig,
+    pub setup_ack_kvm_tcg: bool, // operator acknowledged TCG fallback
+    // Storage pools / peers / replication (v0.13.0).
+    pub pools: Vec<crate::pool::PoolDef>,
+    pub peers: Vec<crate::migrate::PeerDef>,
+    pub replicas: Vec<crate::migrate::ReplicaDef>,
 }
 
 impl Default for Settings {
@@ -101,6 +111,13 @@ impl Default for Settings {
             alert_disk_pct: 90,
             alert_temp_c: 80,
             nic_roles: Vec::new(),
+            notify: crate::ops2::NotifyConfig::default(),
+            ext_backup: crate::ops2::ExtBackupConfig::default(),
+            history: crate::ops2::HistoryConfig::default(),
+            setup_ack_kvm_tcg: false,
+            pools: Vec::new(),
+            peers: Vec::new(),
+            replicas: Vec::new(),
         }
     }
 }
@@ -198,6 +215,9 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     if !(40..=120).contains(&s.alert_temp_c) {
         return Err("温度アラート閾値は40〜120℃にしてください".into());
     }
+    s.notify.validate()?;
+    s.ext_backup.validate()?;
+    s.history.validate()?;
     if s.nic_roles.len() > 32 {
         return Err("NIC役割は32件までです".into());
     }
@@ -313,6 +333,52 @@ pub fn validate(s: &Settings) -> Result<(), String> {
                     return Err(format!("ブリッジ{}の{label}が不正です: {v}", b.name));
                 }
             }
+        }
+    }
+    // Storage pools / peers / replicas (v0.13.0).
+    if s.pools.len() > 32 {
+        return Err("ストレージプールは32件までです".into());
+    }
+    for (i, pool) in s.pools.iter().enumerate() {
+        if !crate::pool::valid_pool_id(&pool.id) {
+            return Err(format!("プールIDが不正です: {}", pool.id));
+        }
+        if !crate::pool::valid_pool_kind(&pool.kind) {
+            return Err(format!("プール種別が不正です: {}", pool.kind));
+        }
+        if s.pools[..i].iter().any(|o| o.id == pool.id) {
+            return Err(format!("プール {} が重複しています", pool.id));
+        }
+    }
+    if s.peers.len() > 32 {
+        return Err("ピアホストは32件までです".into());
+    }
+    for (i, peer) in s.peers.iter().enumerate() {
+        // Token may be empty after config import (stripped);
+        // peer operations refuse then with guidance.
+        if !peer.token.is_empty() {
+            crate::migrate::validate_peer(peer)?;
+        } else if !crate::migrate::valid_peer_id(&peer.id)
+            || !crate::migrate::valid_peer_address(&peer.address)
+        {
+            return Err(format!("ピア {} の定義が不正です", peer.id));
+        }
+        if s.peers[..i].iter().any(|o| o.id == peer.id) {
+            return Err(format!("ピア {} が重複しています", peer.id));
+        }
+    }
+    for replica in &s.replicas {
+        if !(100..=999).contains(&replica.vm_id) {
+            return Err(format!("複製対象VM IDが不正です: {}", replica.vm_id));
+        }
+        if !s.peers.iter().any(|p| p.id == replica.peer_id) {
+            return Err(format!(
+                "複製先ピア {} が登録されていません",
+                replica.peer_id
+            ));
+        }
+        if replica.interval_hours > 8760 {
+            return Err("複製間隔は8760時間以内にしてください".into());
         }
     }
     Ok(())

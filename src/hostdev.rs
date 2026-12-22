@@ -994,8 +994,12 @@ pub fn firewall_rules(
         "table inet yadoos {\n chain input {\n  type filter hook input priority -10; policy accept;\n",
     );
     // Management TCP: Web GUI HTTP/HTTPS (+API/metrics on HTTPS),
-    // external VNC 5900-5999. WoL UDP 7/9 starts VMs: also mgmt.
-    let tcp_ports = format!("{{ {web_port}, {https_port}, 5900-5999 }}");
+    // external VNC 5900-6799, external SPICE 6100-6999 and
+    // live-migration incoming+NBD 14400-16299 (v0.13.0, plaintext
+    // streams: management LAN only). WoL UDP 7/9: also mgmt.
+    let tcp_ports = format!(
+        "{{ {web_port}, {https_port}, 5900-6999, 14400-16299 }}"
+    );
     for name in &drop_ifaces {
         s.push_str(&format!(
             "  iifname \"{name}\" tcp dport {tcp_ports} drop\n"
@@ -1047,7 +1051,14 @@ pub fn apply_firewall() {
             return;
         }
     }
-    for m in ["nf_tables", "nf_conntrack", "nft_ct"] {
+    for m in [
+        "nf_tables",
+        "nf_conntrack",
+        "nft_ct",
+        "nft_meta_bridge",
+        "nf_conntrack_bridge",
+        "nft_reject_bridge",
+    ] {
         sys::load_module_named(m);
     }
     // Replace our table atomically: delete (ignore error) + add.
@@ -1095,6 +1106,9 @@ pub fn apply_firewall() {
             rules.matches(" drop").count()
         ));
     }
+    // Per-VM firewall lives in its own tables; re-apply after
+    // any management-firewall change (network reconfiguration).
+    crate::vm::apply_vm_firewall_async();
 }
 
 /// Validate a proposed role set against present NICs: at least
@@ -1793,6 +1807,7 @@ pub fn apply_all_bridges(settings: &Settings) {
             }
         }
     }
+    crate::vm::apply_vm_firewall_async();
 }
 
 /// Re-apply only bridges whose uplink is `uplink` (hotplug):
@@ -1808,6 +1823,7 @@ pub fn apply_bridges_for_uplink(settings: &Settings, uplink: &str) {
             )),
         }
     }
+    crate::vm::apply_vm_firewall_async();
 }
 
 // Pending network change with timeout rollback ---------------------------
@@ -2896,6 +2912,7 @@ pub fn reconcile_network(allow_dhcp: bool) {
     };
     reconcile_inner(allow_dhcp);
     apply_firewall();
+    crate::vm::apply_vm_firewall_async();
 }
 
 fn reconcile_inner(allow_dhcp: bool) {
@@ -3478,7 +3495,8 @@ mod tests {
         assert!(rules.contains("\"tap*\""));
         assert!(!rules.contains("\"eth0\""));
         assert!(rules.contains("8443"));
-        assert!(rules.contains("5900-5999"));
+        assert!(rules.contains("5900-6999"));
+        assert!(rules.contains("14400-16299"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-architecture guest boot verification (v0.9.0).
+"""Multi-architecture guest boot verification (v0.13.0).
 
 Boots every bundled qemu-system-* with the same machine/device
 preset YadoOS generates (src/vm.rs ARCHES), checks firmware serial
@@ -293,14 +293,100 @@ def run_fmtowns():
     return ok
 
 
+def _mame_base(driver):
+    mame = ROOTFS / "usr" / "bin" / "mame"
+    return [str(LOADER), "--library-path", f"{ROOTFS}/usr/lib:{ROOTFS}/lib",
+            str(mame), driver, "-cfg_directory", str(WORK / f"{driver}-cfg"),
+            "-skip_gameinfo", "-video", "none", "-noswitchres",
+            "-sound", "none"]
+
+
+def run_x68000():
+    """X68000 ROM is bring-your-own: empty rompath must error."""
+    if not (ROOTFS / "usr" / "bin" / "mame").exists():
+        print("[FAIL] x68000       mame binary missing in rootfs")
+        return False
+    env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+    empty = WORK / "x68-empty-roms"; empty.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(_mame_base("x68kxvi") + ["-rompath", str(empty)],
+                       capture_output=True, text=True, timeout=60, env=env)
+    out = r.stdout + r.stderr
+    ok = r.returncode != 0 and "NOT FOUND" in out
+    print(f"[{'OK ' if ok else 'FAIL'}] x68000       no-ROM error (exit {r.returncode})")
+    if not ok:
+        print("  mame out:", out[:400])
+    return ok
+
+
+def run_msx():
+    """MSX boots from bundled C-BIOS: frame must appear."""
+    import shutil as _sh
+    romdir = WORK / "msx-roms" / "nms8250"
+    romdir.mkdir(parents=True, exist_ok=True)
+    cbios = ROOTFS / "usr" / "share" / "yadoos" / "cbios"
+    for src, dst in [("cbios_main_msx2_jp.rom", "d23c256eac.ic119"),
+                     ("cbios_sub.rom", "d23128ec.ic118"),
+                     ("cbios_disk.rom", "v1.08.ic117")]:
+        if not (cbios / src).exists():
+            print(f"[FAIL] msx          C-BIOS {src} missing in rootfs")
+            return False
+        _sh.copy2(cbios / src, romdir / dst)
+    lua = WORK / "msx-frame.lua"; frame = WORK / "msx-frame.raw"
+    if frame.exists():
+        frame.unlink()
+    lua.write_text(
+        'local n=0 emu.register_frame_done(function() n=n+1 '
+        'if n>=300 then for _,s in pairs(manager.machine.screens) do '
+        'local px,w,h=s:pixels() local f=io.open("' + str(frame) + '","wb") '
+        'f:write(w.."x"..h.." ") f:write(px) f:close() break end '
+        'manager.machine:exit() end end, "t")\n')
+    env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+    r = subprocess.run(_mame_base("nms8250") + [
+        "-bios", "v1.08", "-rompath", str(WORK / "msx-roms"),
+        "-autoboot_script", str(lua)],
+        capture_output=True, text=True, timeout=120, env=env)
+    ok = r.returncode == 0 and frame.exists() and frame.stat().st_size > 100000
+    head = frame.read_bytes()[:16] if frame.exists() else b""
+    print(f"[{'OK ' if ok else 'FAIL'}] msx          C-BIOS frame {head!r}")
+    if not ok:
+        print("  mame out:", (r.stdout + r.stderr)[:400])
+    return ok
+
+
+def run_pc98():
+    """PC-98 DOSBox-X: binary present and reports its version;
+    the nested-YadoOS evidence test proves the boot screen."""
+    exe = ROOTFS / "usr" / "bin" / "dosbox-x"
+    if not exe.exists():
+        print("[FAIL] pc98         dosbox-x missing in rootfs")
+        return False
+    env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+               HOME=str(WORK))
+    try:
+        r = subprocess.run([str(LOADER), "--library-path",
+                            f"{ROOTFS}/usr/lib:{ROOTFS}/lib", str(exe),
+                            "-version"],
+                           capture_output=True, text=True, timeout=30, env=env)
+        out = r.stdout + r.stderr
+    except subprocess.TimeoutExpired:
+        out = ""
+    ok = "DOSBox" in out
+    print(f"[{'OK ' if ok else 'FAIL'}] pc98         dosbox-x {out.strip().splitlines()[0][:60] if out.strip() else 'no version output'}")
+    return ok
+
+
 def main():
     if not (ROOTFS / "usr" / "bin" / "qemu-system-sparc64").exists():
         sys.exit("build/rootfs missing qemu-system-*; run build.py first")
     WORK.mkdir(parents=True, exist_ok=True)
-    only = sys.argv[1:] or list(ARCHES) + ["fmtowns"]
-    results = {a: run_arch(a, ARCHES[a]) for a in only if a != "fmtowns"}
+    only = sys.argv[1:] or list(ARCHES) + ["fmtowns", "pc98", "x68000", "msx"]
+    results = {a: run_arch(a, ARCHES[a]) for a in only if a in ARCHES}
     if "fmtowns" in only:
         results["fmtowns"] = run_fmtowns()
+    for name, fn in [("pc98", run_pc98), ("x68000", run_x68000),
+                     ("msx", run_msx)]:
+        if name in only:
+            results[name] = fn()
     if not sys.argv[1:]:
         results["snapshot"] = snapshot_check()
     passed = sum(results.values())

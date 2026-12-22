@@ -14,6 +14,9 @@
 //! data partition, never held in RAM: a 2 GiB ISO must not OOM the
 //! host that is supposed to run the guests.
 
+use crate::ops2;
+use crate::retro;
+use crate::secboot;
 use crate::settings::{self, Settings};
 use crate::state;
 use crate::vm::{self, VmDef};
@@ -650,7 +653,7 @@ fn url_decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => {
+            b'%' if i + 3 <= bytes.len() => {
                 if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                     out.push(v);
                     i += 2;
@@ -1189,6 +1192,10 @@ fn handle(mut stream: Box<dyn ReadWrite>, web: &WebState, tls: bool, peer: &str)
         handle_console_ws(stream, &req, web, &csrf);
         return;
     }
+    if req.method == "GET" && path.starts_with("/api/vm/") && path.ends_with("/spice.ws") {
+        handle_spice_ws(stream, &req, web, &csrf);
+        return;
+    }
     match (req.method.as_str(), path) {
         ("GET", "/") => respond_html(&mut *stream, "200 OK", &dashboard_page(&req, &csrf)),
         ("GET", "/vm") => {
@@ -1208,9 +1215,44 @@ fn handle(mut stream: Box<dyn ReadWrite>, web: &WebState, tls: bool, peer: &str)
         ("GET", "/templates") => respond_html(&mut *stream, "200 OK", &templates_page(&req, &csrf)),
         ("GET", "/media") => respond_html(&mut *stream, "200 OK", &media_page(&req, &csrf)),
         ("GET", "/host") => respond_html(&mut *stream, "200 OK", &host_page(&req, &csrf)),
+        ("GET", "/pools") => respond_html(&mut *stream, "200 OK", &pools_page(&req, &csrf)),
+        ("GET", "/peers") => respond_html(&mut *stream, "200 OK", &peers_page(&req, &csrf)),
+        ("GET", "/vm/spice") => {
+            let id: u32 = query_get(&req.query, "id")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            match spice_page(id, &csrf) {
+                Some(html) => respond_html(&mut *stream, "200 OK", &html),
+                None => respond_html(&mut *stream, "404 Not Found", &page_at("見つかりません", "", "<p>その仮想マシンはありません。</p>")),
+            }
+        }
+        ("GET", p) if p.starts_with("/spice-html5/") => {
+            serve_spice_html5(&mut *stream, p)
+        }
         ("GET", "/log") => respond_html(&mut *stream, "200 OK", &log_page()),
         ("GET", "/backup") => respond_html(&mut *stream, "200 OK", &backup_page(&req, &csrf)),
         ("GET", "/history") => respond_html(&mut *stream, "200 OK", &history_page(&req, &csrf)),
+        ("GET", "/metrics-history") => {
+            respond_html(&mut *stream, "200 OK", &metrics_history_page(&req, &csrf))
+        }
+        ("GET", "/api/history") => respond(
+            &mut *stream,
+            "200 OK",
+            "application/json",
+            history_json_for_query(&req.query).as_bytes(),
+            &[],
+        ),
+        ("GET", "/host/diag/download") => {
+            let name = query_get(&req.query, "name").unwrap_or_default();
+            match diag_bundle_path(&name) {
+                Some(path) => respond_file(&mut *stream, &path, &name),
+                None => respond_html(
+                    &mut *stream,
+                    "404 Not Found",
+                    &page_at("見つかりません", "", "<p>その診断バンドルはありません。</p>"),
+                ),
+            }
+        }
         ("GET", "/accounts") => {
             respond_html(&mut *stream, "200 OK", &accounts_page(&req, &csrf))
         }
@@ -1342,7 +1384,14 @@ pub fn role_gate(
             if method != "GET" {
                 return Err("閲覧のみアカウントでは操作できません".into());
             }
-            if matches!(path, "/backup/download" | "/config/export" | "/accounts" | "/tokens") {
+            if matches!(
+                path,
+                "/backup/download"
+                    | "/config/export"
+                    | "/accounts"
+                    | "/tokens"
+                    | "/host/diag/download"
+            ) {
                 return Err("閲覧のみアカウントではこのページを開けません".into());
             }
             Ok(())
@@ -1357,7 +1406,16 @@ pub fn role_gate(
                 || path.starts_with("/history")
                 || path == "/backup/restore"
                 || path == "/backup/delete"
-                || path == "/backup/upload";
+                || path == "/backup/upload"
+                // External backup (device mount + copy), diagnostic
+                // bundle and notification settings are admin-only;
+                // /host/* above already covers diag/notify/history
+                // settings, this covers the /backup/external* pair.
+                || path.starts_with("/backup/external")
+                || path.starts_with("/pools")
+                || path.starts_with("/peers")
+                || path.starts_with("/migrate")
+                || path.starts_with("/replica");
             if admin_only {
                 return Err("この操作には管理者アカウントが必要です".into());
             }
@@ -1947,9 +2005,77 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
     if has("towns_rom") {
         def.towns_rom = get("towns_rom").trim().to_string();
     }
+    // Retro machines (v0.12.0): towns_rom is reused as the ROM
+    // zip for PC-98 / X68000 / MSX, retro_cart is the MSX
+    // cartridge image. Legacy posts without the fields keep the
+    // stored values instead of wiping them.
+    if has("retro_cart") {
+        def.retro_cart = get("retro_cart").trim().to_string();
+    } else if let Some(old) = vm::get_vm(id) {
+        def.retro_cart = old.retro_cart;
+        if !has("towns_rom") {
+            def.towns_rom = old.towns_rom;
+        }
+    }
+    // Secure Boot / TPM (v0.12.0). The detailed form carries a
+    // marker so an unchecked box means "off"; legacy posts keep
+    // the stored values.
+    if has("secboot_present") {
+        def.secure_boot = has("secure_boot");
+        let tpm = get("tpm");
+        def.tpm = if tpm.trim().is_empty() {
+            "none".into()
+        } else {
+            tpm.trim().to_string()
+        };
+    } else if let Some(old) = vm::get_vm(id) {
+        def.secure_boot = old.secure_boot;
+        def.tpm = old.tpm;
+    }
+    // Storage pool / SPICE (v0.13.0).
+    if has("pool") && !get("pool").trim().is_empty() {
+        def.pool = get("pool").trim().to_string();
+    } else if let Some(old) = vm::get_vm(id) {
+        def.pool = old.pool;
+    }
+    if has("spice_present") {
+        def.spice_enabled = has("spice_enabled");
+        def.spice_external = has("spice_external");
+        let pw = get("spice_password");
+        if !pw.trim().is_empty() {
+            def.spice_password = pw.trim().to_string();
+        } else if let Some(old) = vm::get_vm(id) {
+            def.spice_password = old.spice_password;
+        }
+        if has("clear_migrated") {
+            def.migrated_to.clear();
+        } else if let Some(old) = vm::get_vm(id) {
+            def.migrated_to = old.migrated_to;
+        }
+    } else if let Some(old) = vm::get_vm(id) {
+        def.spice_enabled = old.spice_enabled;
+        def.spice_external = old.spice_external;
+        def.spice_password = old.spice_password;
+        def.migrated_to = old.migrated_to;
+    }
+    // Per-VM firewall rules are edited on their own card
+    // (POST /vm/firewall); a settings save must not wipe them.
+    if let Some(old) = vm::get_vm(id) {
+        def.fw_rules = old.fw_rules;
+    }
     if get("wizard_preset").trim() == "fmtowns" || def.guest_os == "fmtowns" {
         def.arch = "fmtowns".into();
         def.guest_os = "fmtowns".into();
+    }
+    {
+        let preset = get("wizard_preset");
+        let preset = preset.trim();
+        if retro::is_retro_arch(preset) {
+            def.arch = preset.to_string();
+            def.guest_os = preset.to_string();
+        } else if has("wizard") && retro::is_retro_arch(&def.guest_os) {
+            def.arch = def.guest_os.clone();
+        }
     }
 
     // Legacy mirrors, then let normalize() reconcile everything.
@@ -1988,6 +2114,12 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
             def.kernel_append.clone(),
             def.icount.clone(),
         );
+        let (retro_cart, secure_boot, tpm, fw_rules) = (
+            def.retro_cart.clone(),
+            def.secure_boot,
+            def.tpm.clone(),
+            def.fw_rules.clone(),
+        );
         let arch_id = def.arch.clone();
         vm::apply_arch_preset(&mut def, &arch_id)?;
         def.ram_mib = ram;
@@ -2000,16 +2132,35 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
         def.cdroms = cdroms;
         def.serials = serials;
         if def.arch == "fmtowns" {
+            if !floppies.is_empty() { def.floppies = floppies.clone(); }
+            if sound != "none" { def.sound = sound.clone(); }
+            def.audio_backend = audio_backend.clone();
+            def.audio_device = audio_device.clone();
+            if !boot_order.is_empty() { def.boot_order = boot_order.clone(); }
+            def.towns_rom = towns_rom.clone();
+            // Wizard defaults (2048MiB/16GiB) are not TOWNS-shaped.
+            if def.ram_mib > 6 { def.ram_mib = 4; }
+            def.cores = 1; def.vcpu = 1;
+        }
+        if let Some(spec) = retro::spec_for_arch(&def.arch) {
+            // PC-98 / X68000 / MSX shape, like FM TOWNS above:
+            // keep the operator's media/audio choices, clamp the
+            // wizard-sized RAM/CPU to what the machine has.
             if !floppies.is_empty() { def.floppies = floppies; }
             if sound != "none" { def.sound = sound; }
             def.audio_backend = audio_backend;
             def.audio_device = audio_device;
             if !boot_order.is_empty() { def.boot_order = boot_order; }
             def.towns_rom = towns_rom;
-            // Wizard defaults (2048MiB/16GiB) are not TOWNS-shaped.
-            if def.ram_mib > 6 { def.ram_mib = 4; }
+            if def.ram_mib > spec.max_ram_mib { def.ram_mib = spec.ram_mib; }
+            if def.ram_mib == 0 { def.ram_mib = spec.ram_mib; }
             def.cores = 1; def.vcpu = 1;
+            def.guest_os = spec.arch.into();
         }
+        def.retro_cart = retro_cart;
+        def.secure_boot = secure_boot;
+        def.tpm = tpm;
+        def.fw_rules = fw_rules;
         def.kernel = kernel;
         def.initrd = initrd;
         def.kernel_append = kernel_append;
@@ -2022,6 +2173,7 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
                 || (def.arch == "s390x" && matches!(d.bus.as_str(), "ide" | "sata"))
                 || (def.arch == "hppa" && d.bus != "scsi")
                 || (def.arch == "fmtowns" && d.bus != "scsi")
+                || (retro::is_retro_arch(&def.arch) && d.bus != info.disk_bus)
                 || (def.arch == "sh4" && d.bus != "ide")
                 || (matches!(def.arch.as_str(), "microblaze" | "rx" | "tricore" | "avr" | "hexagon") && d.bus != "none")
                 || (d.bus == "none" && !matches!(def.arch.as_str(), "microblaze" | "rx" | "tricore" | "avr" | "hexagon")) {
@@ -2031,7 +2183,8 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
         for n in &mut def.nics {
             let ok = match def.arch.as_str() {
                 "sparc" => n.model == "lance",
-                "rx" | "tricore" | "avr" | "hexagon" | "fmtowns" => n.model == "none",
+                "rx" | "tricore" | "avr" | "hexagon" | "fmtowns" | "pc98" | "x68000"
+                | "msx" => n.model == "none",
                 "microblaze" => n.model == "onboard",
                 "m68k" | "s390x" => n.model == "virtio",
                 "sparc64" => matches!(n.model.as_str(), "sunhme" | "e1000" | "rtl8139" | "virtio"),
@@ -2040,6 +2193,18 @@ fn form_vm(form: &HashMap<String, String>, id: u32) -> Result<VmDef, String> {
             };
             if !ok { n.model = info.nic_model.into(); }
         }
+    }
+    // Secure Boot needs x86_64 + UEFI + q35 (SMM). On x86_64 we
+    // fix firmware/machine up instead of dead-ending the save;
+    // the form says so. Other arches get the validator's error.
+    if def.secure_boot && def.arch == "x86_64" {
+        def.firmware = "uefi".into();
+        def.machine = "q35".into();
+    }
+    {
+        let cfg = secboot::SecBootCfg::new(def.secure_boot, secboot::TpmKind::parse(&def.tpm)?);
+        cfg.validate(&def.arch, &def.firmware, &def.machine)?;
+        def.tpm = cfg.tpm.as_str().to_string();
     }
     def.normalize();
     Ok(def)
@@ -2081,9 +2246,36 @@ fn quick_form_vm(
         };
     }
     let mut def = vm::new_default(id, &name);
-    vm::apply_guest_preset(&mut def, &preset)?;
+    if retro::is_retro_arch(&preset) {
+        // Retro shape is fixed by the machine spec; the guest
+        // preset (when present) only refines it.
+        let _ = vm::apply_guest_preset(&mut def, &preset);
+        let spec = retro::spec_for_arch(&preset).unwrap();
+        def.arch = spec.arch.into();
+        def.guest_os = spec.arch.into();
+        def.ram_mib = spec.ram_mib;
+        def.sockets = 1;
+        def.cores = 1;
+        def.threads = 1;
+        def.vcpu = 1;
+        def.balloon = false;
+        if let Some(info) = vm::arch_info(spec.arch) {
+            def.machine = info.machine.into();
+            def.firmware = info.firmware.into();
+            def.video = info.video.into();
+            def.usb = info.usb.into();
+            for d in &mut def.disks {
+                d.bus = info.disk_bus.into();
+            }
+            for n in &mut def.nics {
+                n.model = info.nic_model.into();
+            }
+        }
+    } else {
+        vm::apply_guest_preset(&mut def, &preset)?;
+    }
     let size = get("quick_size");
-    if preset == "fmtowns" {
+    if preset == "fmtowns" || retro::is_retro_arch(&preset) {
         // TOWNS shape is fixed by the preset (4MiB/1core).
         if let Some(d0) = def.disks.first_mut() { d0.size_gib = 1; }
     } else {
@@ -2471,48 +2663,45 @@ fn handle_post(stream: &mut dyn ReadWrite, req: &Request, web: &WebState, csrf: 
         }
         "/host/settings" => {
             let result = (|| -> Result<String, String> {
-                let s = Settings {
-                    hostname: form
-                        .get("hostname")
-                        .cloned()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                    web_port: form
-                        .get("web_port")
-                        .and_then(|v| v.parse().ok())
-                        .ok_or("HTTPポートが不正です")?,
-                    https_port: form
-                        .get("https_port")
-                        .and_then(|v| v.parse().ok())
-                        .ok_or("HTTPSポートが不正です")?,
-                    governor: form
-                        .get("governor")
-                        .cloned()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                    bridges: settings::get().bridges,
-                    nic_roles: settings::get().nic_roles,
-                    backup_keep: form
-                        .get("backup_keep")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or_else(|| settings::get().backup_keep),
-                    backup_schedule: form
-                        .get("backup_schedule")
-                        .cloned()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                    alert_disk_pct: form
-                        .get("alert_disk_pct")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or_else(|| settings::get().alert_disk_pct),
-                    alert_temp_c: form
-                        .get("alert_temp_c")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or_else(|| settings::get().alert_temp_c),
-                };
+                // Clone-modify so fields this form does not carry
+                // (bridges, NIC roles, notify/ext_backup/history/
+                // setup_ack) survive the save.
+                let mut s = settings::get();
+                s.hostname = form
+                    .get("hostname")
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                s.web_port = form
+                    .get("web_port")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("HTTPポートが不正です")?;
+                s.https_port = form
+                    .get("https_port")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("HTTPSポートが不正です")?;
+                s.governor = form
+                    .get("governor")
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if let Some(v) = form.get("backup_keep").and_then(|v| v.parse().ok()) {
+                    s.backup_keep = v;
+                }
+                s.backup_schedule = form
+                    .get("backup_schedule")
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if let Some(v) = form.get("alert_disk_pct").and_then(|v| v.parse().ok()) {
+                    s.alert_disk_pct = v;
+                }
+                if let Some(v) = form.get("alert_temp_c").and_then(|v| v.parse().ok()) {
+                    s.alert_temp_c = v;
+                }
                 settings::update(s.clone())?;
                 crate::sys::set_hostname(&s.hostname);
                 let mut msg = "ホスト設定を保存しました（ポート変更は再起動後に有効）".to_string();
@@ -2813,6 +3002,400 @@ fn handle_post(stream: &mut dyn ReadWrite, req: &Request, web: &WebState, csrf: 
                 .unwrap_or(0);
             flash_redirect(stream, &vm_target, vm::grow_disk(id, index, new_gib));
         }
+        // ---- v0.12.0 operations (setup/diag/notify/history/
+        // external backup/VM firewall/secure boot) ----
+        "/host/setup-ack" => {
+            let ack = form.get("ack_tcg").map(|v| v == "1").unwrap_or(false);
+            let result = update_settings(|s| s.setup_ack_kvm_tcg = ack).map(|_| {
+                if ack {
+                    "TCG運用を確認済みにしました（セットアップ進捗に反映されます）".to_string()
+                } else {
+                    "TCG運用の確認を取り消しました".to_string()
+                }
+            });
+            flash_redirect(stream, "/host#setup", result);
+        }
+        "/host/diag" => {
+            // Admin-only (role_gate: /host/*). Runs on a worker
+            // thread; the host page shows progress + download.
+            let options = ops2::DiagOptions {
+                mask_ip_mac: form.contains_key("mask_ip_mac"),
+                log_lines: form
+                    .get("log_lines")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(5000),
+            };
+            let result = start_job(&DIAG_JOB, "診断バンドル生成", move || {
+                let path = ops2::save_diag_bundle(&options)?;
+                Ok(path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default())
+            });
+            flash_redirect(stream, "/host#diag", result);
+        }
+        "/host/notify" => {
+            let result = parse_notify_form(&form).and_then(|cfg| {
+                let summary = cfg.summary();
+                update_settings(|s| s.notify = cfg)?;
+                Ok(format!("通知設定を保存しました（{summary}）"))
+            });
+            flash_redirect(stream, "/host#notify", result);
+        }
+        "/host/notify/test" => {
+            // Save the form first (blank secrets keep the stored
+            // ones), then test-send on a worker thread so a slow
+            // SMTP/webhook endpoint cannot stall the page.
+            let result = parse_notify_form(&form).and_then(|cfg| {
+                update_settings(|s| s.notify = cfg.clone())?;
+                start_job(&NOTIFY_JOB, "通知テスト送信", move || {
+                    let results = ops2::notify_test(&cfg)?;
+                    let lines: Vec<String> = results
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{}: {}（{}）",
+                                r.channel,
+                                if r.ok { "送信成功" } else { "送信失敗" },
+                                r.detail
+                            )
+                        })
+                        .collect();
+                    if results.iter().all(|r| r.ok) {
+                        Ok(lines.join("\n"))
+                    } else {
+                        Err(lines.join("\n"))
+                    }
+                })
+            });
+            flash_redirect(stream, "/host#notify", result);
+        }
+        "/host/history-settings" => {
+            let result = parse_history_form(&form).and_then(|cfg| {
+                let msg = format!(
+                    "履歴設定を保存しました（{}、記録間隔{}秒、保持{}日）",
+                    if cfg.enabled { "有効" } else { "無効" },
+                    cfg.interval_secs,
+                    cfg.keep_days
+                );
+                update_settings(|s| s.history = cfg)?;
+                Ok(msg)
+            });
+            flash_redirect(stream, "/metrics-history", result);
+        }
+        "/backup/external/settings" => {
+            let result = parse_ext_backup_form(&form).and_then(|cfg| {
+                update_settings(|s| s.ext_backup = cfg)?;
+                Ok("外部バックアップ設定を保存しました".to_string())
+            });
+            flash_redirect(stream, "/backup#external", result);
+        }
+        "/backup/external" => {
+            // Save the form, then copy on a worker thread (a USB
+            // copy of several archives takes a while); the backup
+            // page shows the running state and the final report.
+            let result = parse_ext_backup_form(&form).and_then(|cfg| {
+                update_settings(|s| s.ext_backup = cfg.clone())?;
+                start_job(&EXT_BACKUP_JOB, "外部バックアップ", move || {
+                    let mut run_cfg = cfg.clone();
+                    // A manual run is an explicit request even when
+                    // automatic external backup is disabled.
+                    run_cfg.enabled = true;
+                    let report = ops2::run_ext_backup(&run_cfg, None)?;
+                    let mut lines = vec![report.summary()];
+                    for name in &report.copied {
+                        lines.push(format!("コピー: {name}"));
+                    }
+                    for name in &report.skipped {
+                        lines.push(format!("検証済みスキップ: {name}"));
+                    }
+                    for name in &report.pruned {
+                        lines.push(format!("世代整理で削除: {name}"));
+                    }
+                    for e in &report.errors {
+                        lines.push(format!("エラー: {e}"));
+                    }
+                    if report.is_ok() {
+                        Ok(lines.join("\n"))
+                    } else {
+                        Err(lines.join("\n"))
+                    }
+                })
+            });
+            flash_redirect(stream, "/backup#external", result);
+        }
+        "/vm/firewall" => {
+            let result = (|| -> Result<String, String> {
+                let rules = parse_fw_form(&form)?;
+                let def = vm::get_vm(id).ok_or_else(|| format!("VM {id}がありません"))?;
+                let warnings = ops2::fw_warnings(&def, &rules);
+                let count = rules.len();
+                vm::save_config_mutated(|cfg| {
+                    let vm_def = cfg
+                        .vms
+                        .iter_mut()
+                        .find(|v| v.id == id)
+                        .ok_or_else(|| format!("VM {id}がありません"))?;
+                    vm_def.fw_rules = rules.clone();
+                    Ok(())
+                })?;
+                // Apply the whole ruleset (all VMs) right away;
+                // works while the VM runs (nftables, no restart).
+                let by_vm: HashMap<u32, Vec<ops2::VmFwRule>> = vm::config_snapshot()
+                    .vms
+                    .into_iter()
+                    .map(|v| (v.id, v.fw_rules))
+                    .collect();
+                let applied = match ops2::apply_vm_firewall(&by_vm) {
+                    Ok(m) => m,
+                    Err(e) => format!("適用に失敗しました: {e}（設定は保存済みです）"),
+                };
+                let mut msg = format!(
+                    "VM {id} のファイアウォールルール{count}件を保存しました。{applied}"
+                );
+                for w in &warnings {
+                    msg.push_str(&format!(" 警告: {w}"));
+                }
+                Ok(msg)
+            })();
+            flash_redirect(stream, &format!("{vm_target}#firewall"), result);
+        }
+        "/vm/secboot-reset" => {
+            let action = form.get("action").cloned().unwrap_or_default();
+            let result = (|| -> Result<String, String> {
+                if form.get("confirm").map(|v| v.as_str()) != Some("RESET") {
+                    return Err("リセットするには確認欄に RESET と入力してください".into());
+                }
+                if vm::is_running(id) {
+                    return Err("稼働中のVMではリセットできません（先に停止してください）".into());
+                }
+                let def = vm::get_vm(id).ok_or_else(|| format!("VM {id}がありません"))?;
+                let dir = vm::vm_dir(&vm::data_dir(), id);
+                match action.as_str() {
+                    "nvram" => {
+                        let nvram = dir.join("nvram.fd");
+                        if !nvram.exists() {
+                            return Err(
+                                "NVRAM（nvram.fd）がまだありません（次回UEFI起動時に作成されます）"
+                                    .into(),
+                            );
+                        }
+                        std::fs::rename(&nvram, dir.join("nvram.fd.bak"))
+                            .map_err(|e| format!("NVRAM退避失敗: {e}"))?;
+                        let _ = std::fs::remove_file(dir.join("nvram.code"));
+                        crate::sys::sync_disks();
+                        state::log_line(format!(
+                            "[secboot] VM {id} NVRAMをリセットしました（旧: nvram.fd.bak）"
+                        ));
+                        Ok(format!(
+                            "VM {id} のNVRAMをリセットしました（旧ファイルは nvram.fd.bak）。次回起動時に{}作り直されます（ブートエントリと登録キーは初期化されます）",
+                            if def.secure_boot {
+                                "Microsoftキー登録済みで"
+                            } else {
+                                ""
+                            }
+                        ))
+                    }
+                    "tpm" => {
+                        let removed = secboot::reset_tpm_state(&dir)?;
+                        crate::sys::sync_disks();
+                        state::log_line(format!(
+                            "[secboot] VM {id} TPM状態をリセットしました（削除: {removed}）"
+                        ));
+                        Ok(if removed {
+                            format!(
+                                "VM {id} のTPM状態を削除しました。次回起動時に新しいTPMになります（BitLocker等は回復キーが必要になる場合があります）"
+                            )
+                        } else {
+                            format!("VM {id} のTPM状態はまだありませんでした")
+                        })
+                    }
+                    other => Err(format!("不明な操作です: {other}")),
+                }
+            })();
+            flash_redirect(stream, &format!("{vm_target}#secboot"), result);
+        }
+        "/pools/create" => {
+            let result = (|| -> Result<String, String> {
+                let pool_id = form.get("pool_id").cloned().unwrap_or_default();
+                let members: Vec<String> = crate::pool::candidate_disks()
+                    .into_iter()
+                    .filter(|d| form.contains_key(&format!("member_{}", d.name)))
+                    .map(|d| d.name)
+                    .collect();
+                if members.is_empty() {
+                    return Err("初期化するディスクを選んでください".into());
+                }
+                let def = crate::pool::PoolDef {
+                    id: pool_id.trim().to_string(),
+                    name: form.get("pool_name").cloned().unwrap_or_default().trim().to_string(),
+                    kind: form.get("pool_kind").cloned().unwrap_or_else(|| "single".into()),
+                    members,
+                    created: crate::state::unix_now(),
+                };
+                if crate::settings::get().pools.iter().any(|p| p.id == def.id) {
+                    return Err(format!("プール {} は既にあります", def.id));
+                }
+                let confirm = form.get("confirm").cloned().unwrap_or_default();
+                match crate::pool::create_pool(&vm::data_dir(), &def, confirm.trim()) {
+                    Ok(msg) => {
+                        let def2 = def.clone();
+                        update_settings(|s| s.pools.push(def2))?;
+                        Ok(format!("プール「{}」を作成しました。{msg}", def.name))
+                    }
+                    Err(e) if e.contains("フォーマット済み") => {
+                        // Formatted but mount failed: persist the
+                        // definition so it can be retried.
+                        let def2 = def.clone();
+                        update_settings(|s| s.pools.push(def2))?;
+                        Err(format!("{e}（プール定義は保存しました）"))
+                    }
+                    Err(e) => Err(e),
+                }
+            })();
+            flash_redirect(stream, "/pools", result);
+        }
+        "/pools/add" => {
+            let result = (|| -> Result<String, String> {
+                let pool_id = form.get("pool_id").cloned().unwrap_or_default();
+                let disks: Vec<String> = crate::pool::candidate_disks()
+                    .into_iter()
+                    .filter(|d| form.contains_key(&format!("member_{}", d.name)))
+                    .map(|d| d.name)
+                    .collect();
+                if disks.len() != 1 {
+                    return Err("追加するディスクを1台選んでください".into());
+                }
+                let mut def = crate::settings::get()
+                    .pools
+                    .into_iter()
+                    .find(|p| p.id == pool_id)
+                    .ok_or_else(|| format!("プール {pool_id} がありません"))?;
+                let confirm = form.get("confirm").cloned().unwrap_or_default();
+                let msg = crate::pool::add_device(
+                    &vm::data_dir(),
+                    &mut def,
+                    &disks[0],
+                    confirm.trim(),
+                )?;
+                let def2 = def.clone();
+                update_settings(|s| {
+                    if let Some(slot) = s.pools.iter_mut().find(|p| p.id == def2.id) {
+                        *slot = def2;
+                    }
+                })?;
+                Ok(msg)
+            })();
+            flash_redirect(stream, "/pools", result);
+        }
+        "/peers/add" => {
+            let result = (|| -> Result<String, String> {
+                let peer = crate::migrate::PeerDef {
+                    id: form.get("peer_id").cloned().unwrap_or_default().trim().to_string(),
+                    name: form.get("peer_name").cloned().unwrap_or_default().trim().to_string(),
+                    address: form.get("peer_address").cloned().unwrap_or_default().trim().to_string(),
+                    token: form.get("peer_token").cloned().unwrap_or_default().trim().to_string(),
+                    created: crate::state::unix_now(),
+                };
+                crate::migrate::validate_peer(&peer)?;
+                if crate::settings::get().peers.iter().any(|p| p.id == peer.id) {
+                    return Err(format!("ピア {} は既に登録されています", peer.id));
+                }
+                let name = peer.name.clone();
+                update_settings(|s| s.peers.push(peer))?;
+                Ok(format!("ピア「{name}」を登録しました"))
+            })();
+            flash_redirect(stream, "/peers", result);
+        }
+        "/peers/delete" => {
+            let peer_id = form.get("peer_id").cloned().unwrap_or_default();
+            let result = update_settings(|s| {
+                s.peers.retain(|p| p.id != peer_id);
+                s.replicas.retain(|r| r.peer_id != peer_id);
+            })
+            .map(|_| format!("ピア {peer_id} を削除しました"));
+            flash_redirect(stream, "/peers", result);
+        }
+        "/peers/check" => {
+            let peer_id = form.get("peer_id").cloned().unwrap_or_default();
+            let result = (|| -> Result<String, String> {
+                let peer = crate::migrate::find_peer(&peer_id)
+                    .ok_or_else(|| format!("ピア {peer_id} がありません"))?;
+                let st = crate::migrate::peer_status(&peer)?;
+                Ok(format!(
+                    "ピア「{}」接続OK: YadoOS v{}、空き{}、VM{}台",
+                    peer.name,
+                    st.version,
+                    vm::fmt_bytes(st.data_free_bytes),
+                    st.vms.len()
+                ))
+            })();
+            flash_redirect(stream, "/peers", result);
+        }
+        "/migrate/start" => {
+            let peer_id = form.get("peer_id").cloned().unwrap_or_default();
+            let result = crate::migrate::start_migration(id, &peer_id);
+            flash_redirect(stream, "/peers", result);
+        }
+        "/migrate/cancel" => {
+            let result = crate::migrate::cancel_migration();
+            flash_redirect(stream, "/peers", result);
+        }
+        "/replica/now" => {
+            let peer_id = form.get("peer_id").cloned().unwrap_or_default();
+            let result = (|| -> Result<String, String> {
+                if crate::migrate::find_peer(&peer_id).is_none() {
+                    return Err(format!("ピア {peer_id} がありません"));
+                }
+                std::thread::spawn(move || {
+                    match crate::migrate::replicate_now(id, &peer_id) {
+                        Ok(msg) => state::log_line(format!("[replica] {msg}")),
+                        Err(e) => state::log_line(format!("[replica] VM {id} 複製失敗: {e}")),
+                    }
+                });
+                Ok(format!("VM {id} の複製を開始しました（完了はログとピア画面で確認してください）"))
+            })();
+            flash_redirect(stream, "/peers", result);
+        }
+        "/replica/add" => {
+            let result = (|| -> Result<String, String> {
+                let peer_id = form.get("peer_id").cloned().unwrap_or_default().trim().to_string();
+                if crate::migrate::find_peer(&peer_id).is_none() {
+                    return Err(format!("ピア {peer_id} がありません"));
+                }
+                if vm::get_vm(id).is_none() {
+                    return Err(format!("VM {id} がありません"));
+                }
+                let interval: u32 = form
+                    .get("interval_hours")
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| (1..=8760).contains(v))
+                    .ok_or("間隔は1〜8760時間で指定してください")?;
+                update_settings(|s| {
+                    s.replicas
+                        .retain(|r| !(r.vm_id == id && r.peer_id == peer_id));
+                    s.replicas.push(crate::migrate::ReplicaDef {
+                        vm_id: id,
+                        peer_id: peer_id.clone(),
+                        interval_hours: interval,
+                        last_ok: 0,
+                        last_error: String::new(),
+                    });
+                })?;
+                Ok(format!("VM {id} → {peer_id} の定期複製（{interval}時間ごと）を追加しました"))
+            })();
+            flash_redirect(stream, "/peers", result);
+        }
+        "/replica/delete" => {
+            let peer_id = form.get("peer_id").cloned().unwrap_or_default();
+            let result = update_settings(|s| {
+                s.replicas
+                    .retain(|r| !(r.vm_id == id && r.peer_id == peer_id));
+            })
+            .map(|_| "定期複製を削除しました".to_string());
+            flash_redirect(stream, "/peers", result);
+        }
         "/media/virtio-win" => {
             std::thread::spawn(|| match crate::ops::download_virtio_win() {
                 Ok(msg) => state::log_line(format!("[media] {msg}")),
@@ -2870,9 +3453,9 @@ fn handle_upload(stream: &mut dyn ReadWrite, req: &Request, web: &WebState, mp: 
                     ));
                 }
                 let kind = vm::media_kind(&filename);
-                if !matches!(kind, "iso" | "disk" | "kernel" | "rom") {
+                if !matches!(kind, "iso" | "disk" | "kernel" | "rom" | "cart") {
                     return Err(format!(
-                        "対応していない拡張子です: {filename}（.iso/.cue/.chd/.img/.qcow2/.vmdk/.raw/.hd/.hdi、FM TOWNS ROMは.zip、カーネル直接起動用は拡張子なしELF/.elf/.fs/.gz等。フロッピーは下のフロッピー欄へ）"
+                        "対応していない拡張子です: {filename}（.iso/.cue/.chd/.img/.qcow2/.vmdk/.raw/.hd/.hdi、レトロ機ROMは.zip、MSXカートリッジは.rom/.mx1、カーネル直接起動用は拡張子なしELF/.elf/.fs/.gz等。フロッピーは下のフロッピー欄へ）"
                     ));
                 }
                 if vm::media_path(&web.data_dir, &filename).is_some() {
@@ -2893,7 +3476,8 @@ fn handle_upload(stream: &mut dyn ReadWrite, req: &Request, web: &WebState, mp: 
                     "イメージ {filename} をアップロードしました（{}）",
                     match kind {
                         "iso" => "CD/DVDへ装着できます",
-                        "rom" => "FM TOWNS VM設定の「FM TOWNS ROM」で選べます",
+                        "rom" => "レトロ機VM設定の「ROM」で選べます",
+                        "cart" => "MSX VM設定の「カートリッジ」で選べます",
                         "kernel" => "VM詳細設定の「カーネル直接起動」で指定できます",
                         _ => "「VMを作成」やVM設定のハードディスク接続で使えます",
                     }
@@ -3200,6 +3784,7 @@ fn page_at(title: &str, active: &str, inner: &str) -> String {
                 ("host", "ホスト", "/host"),
                 ("log", "ログ", "/log"),
                 ("history", "設定履歴", "/history"),
+                ("metrics-history", "リソース履歴", "/metrics-history"),
                 ("tokens", "APIトークン", "/tokens"),
                 ("accounts", "アカウント", "/accounts"),
             ],
@@ -3216,6 +3801,7 @@ fn page_at(title: &str, active: &str, inner: &str) -> String {
             "ストレージ",
             &[
                 ("media", "イメージ", "/media"),
+                ("pools", "ストレージプール", "/pools"),
                 ("templates-storage", "テンプレート", "/templates"),
                 ("backup", "バックアップ", "/backup"),
             ],
@@ -3224,6 +3810,7 @@ fn page_at(title: &str, active: &str, inner: &str) -> String {
             "ネットワーク",
             &[
                 ("network", "ブリッジ", "/host#bridges"),
+                ("peers", "ピアホスト／移行", "/peers"),
                 ("pci", "PCI / IOMMU", "/host#pci"),
             ],
         ),
@@ -3414,12 +4001,1198 @@ fn guest_os_label(guest_os: &str) -> String {
         "rust-os" => "rust-os".into(),
         "dos" => "DOS（レガシー）".into(),
         "fmtowns" => "FM TOWNS".into(),
+        "pc98" => "PC-98".into(),
+        "x68000" => "X68000".into(),
+        "msx" => "MSX".into(),
         "other" | "" => "その他".into(),
         other => other.to_string(),
     }
 }
 
-fn dashboard_page(req: &Request, _csrf: &str) -> String {
+
+// ------------------------------------------------- v0.12.0 operations ----
+// Setup progress / KVM guide / diagnostic bundle / notifications /
+// external backup / resource history / per-VM firewall / Secure
+// Boot + TPM / retro machines. Core logic lives in ops2.rs,
+// retro.rs and secboot.rs; this is only the Web GUI wiring.
+
+fn is_admin() -> bool {
+    current_user().1 == crate::accounts::Role::Admin
+}
+
+/// Clone-modify-save host settings so a form that carries only
+/// some fields never wipes the others.
+fn update_settings<F>(mutate: F) -> Result<(), String>
+where
+    F: FnOnce(&mut Settings),
+{
+    let mut s = settings::get();
+    mutate(&mut s);
+    settings::update(s)
+}
+
+/// One background job slot (diagnostic bundle, notification test,
+/// external backup). The POST starts the work on a worker thread
+/// and redirects; the page renders running/result from here and
+/// auto-reloads while running.
+struct JobState {
+    running: bool,
+    label: String,
+    started: i64,
+    finished: i64,
+    result: Option<Result<String, String>>,
+}
+
+static DIAG_JOB: Mutex<JobState> = Mutex::new(JobState {
+    running: false,
+    label: String::new(),
+    started: 0,
+    finished: 0,
+    result: None,
+});
+static NOTIFY_JOB: Mutex<JobState> = Mutex::new(JobState {
+    running: false,
+    label: String::new(),
+    started: 0,
+    finished: 0,
+    result: None,
+});
+static EXT_BACKUP_JOB: Mutex<JobState> = Mutex::new(JobState {
+    running: false,
+    label: String::new(),
+    started: 0,
+    finished: 0,
+    result: None,
+});
+
+fn start_job<F>(job: &'static Mutex<JobState>, label: &str, work: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, String> + Send + 'static,
+{
+    {
+        let mut state = job.lock().unwrap();
+        if state.running {
+            return Err(format!("{}は実行中です（完了までお待ちください）", state.label));
+        }
+        state.running = true;
+        state.label = label.to_string();
+        state.started = state::unix_now();
+        state.finished = 0;
+        state.result = None;
+    }
+    let label_owned = label.to_string();
+    std::thread::spawn(move || {
+        crate::sys::set_thread_nice(10);
+        let result = work();
+        match &result {
+            Ok(_) => state::log_line(format!("[ops] {label_owned}が完了しました")),
+            Err(e) => state::log_line(format!("[ops] {label_owned}に失敗しました: {e}")),
+        }
+        let mut state = job.lock().unwrap();
+        state.running = false;
+        state.finished = state::unix_now();
+        state.result = Some(result);
+    });
+    Ok(format!(
+        "{label}を開始しました（この画面で結果を確認できます）"
+    ))
+}
+
+/// Render a job slot: running note (+ auto-reload), or the last
+/// result. `render_ok` turns a success payload into HTML (the
+/// diagnostic job stores a file name, the others plain text).
+fn job_status_html(job: &Mutex<JobState>, render_ok: &dyn Fn(&str) -> String) -> String {
+    let state = job.lock().unwrap();
+    if state.running {
+        return format!(
+            "<div class=\"msg\">{}を実行中です（開始 {}）。自動で再読み込みします…</div>\
+<script>setTimeout(function(){{location.reload();}},3000);</script>",
+            esc(&state.label),
+            fmt_unix_jst(state.started)
+        );
+    }
+    match &state.result {
+        Some(Ok(text)) => format!(
+            "<div class=\"msg\">{}（{}）<br>{}</div>",
+            esc(&state.label),
+            fmt_unix_jst(state.finished),
+            render_ok(text)
+        ),
+        Some(Err(e)) => format!(
+            "<div class=\"err\">{}に失敗しました（{}）<br>{}</div>",
+            esc(&state.label),
+            fmt_unix_jst(state.finished),
+            esc(e).replace('\n', "<br>")
+        ),
+        None => String::new(),
+    }
+}
+
+fn diag_bundle_path(name: &str) -> Option<PathBuf> {
+    if !name.starts_with("yadoos-diag-")
+        || !name.ends_with(".zip")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    let path = vm::data_dir().join("diag").join(name);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Notification form -> config. Secret fields are never rendered
+/// back: a blank secret keeps the stored value, the matching
+/// "clear" checkbox removes it.
+fn parse_notify_form(form: &HashMap<String, String>) -> Result<ops2::NotifyConfig, String> {
+    let get = |k: &str| form.get(k).cloned().unwrap_or_default();
+    let mut cfg = settings::get().notify;
+    cfg.enabled = form.contains_key("notify_enabled");
+    if form.contains_key("clear_webhook_url") {
+        cfg.webhook_url = String::new();
+    } else if !get("webhook_url").trim().is_empty() {
+        cfg.webhook_url = get("webhook_url").trim().to_string();
+    }
+    if !get("webhook_format").trim().is_empty() {
+        cfg.webhook_format = get("webhook_format").trim().to_string();
+    }
+    if form.contains_key("clear_webhook_auth") {
+        cfg.webhook_auth = String::new();
+    } else if !get("webhook_auth").is_empty() {
+        cfg.webhook_auth = get("webhook_auth");
+    }
+    cfg.smtp_host = get("smtp_host").trim().to_string();
+    cfg.smtp_port = if get("smtp_port").trim().is_empty() {
+        0
+    } else {
+        get("smtp_port")
+            .trim()
+            .parse()
+            .map_err(|_| "SMTPポートが不正です".to_string())?
+    };
+    if !get("smtp_security").trim().is_empty() {
+        cfg.smtp_security = get("smtp_security").trim().to_string();
+    }
+    cfg.smtp_user = get("smtp_user").trim().to_string();
+    if form.contains_key("clear_smtp_password") {
+        cfg.smtp_password = String::new();
+    } else if !get("smtp_password").is_empty() {
+        cfg.smtp_password = get("smtp_password");
+    }
+    cfg.smtp_from = get("smtp_from").trim().to_string();
+    cfg.smtp_to = get("smtp_to").trim().to_string();
+    cfg.events = ops2::NOTIFY_EVENTS
+        .iter()
+        .filter(|kind| **kind != "test")
+        .filter(|kind| form.contains_key(&format!("notify_event_{kind}")))
+        .map(|kind| kind.to_string())
+        .collect();
+    if !get("min_level").trim().is_empty() {
+        cfg.min_level = get("min_level").trim().to_string();
+    }
+    if !get("cooldown_secs").trim().is_empty() {
+        cfg.cooldown_secs = get("cooldown_secs")
+            .trim()
+            .parse()
+            .map_err(|_| "クールダウン秒数が不正です".to_string())?;
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn parse_ext_backup_form(
+    form: &HashMap<String, String>,
+) -> Result<ops2::ExtBackupConfig, String> {
+    let get = |k: &str| form.get(k).cloned().unwrap_or_default();
+    let mut cfg = settings::get().ext_backup;
+    cfg.enabled = form.contains_key("ext_enabled");
+    if !get("ext_mode").trim().is_empty() {
+        cfg.mode = get("ext_mode").trim().to_string();
+    }
+    cfg.device = get("ext_device").trim().to_string();
+    cfg.dir = get("ext_dir").trim().to_string();
+    if !get("ext_subdir").trim().is_empty() {
+        cfg.subdir = get("ext_subdir").trim().to_string();
+    }
+    if !get("ext_keep").trim().is_empty() {
+        cfg.keep = get("ext_keep")
+            .trim()
+            .parse()
+            .map_err(|_| "保持世代数が不正です".to_string())?;
+    }
+    cfg.after_backup = form.contains_key("ext_after_backup");
+    cfg.include_config = form.contains_key("ext_include_config");
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn parse_history_form(form: &HashMap<String, String>) -> Result<ops2::HistoryConfig, String> {
+    let get = |k: &str| form.get(k).cloned().unwrap_or_default();
+    let mut cfg = settings::get().history;
+    cfg.enabled = form.contains_key("history_enabled");
+    if !get("history_interval_secs").trim().is_empty() {
+        cfg.interval_secs = get("history_interval_secs")
+            .trim()
+            .parse()
+            .map_err(|_| "記録間隔が不正です".to_string())?;
+    }
+    if !get("history_keep_days").trim().is_empty() {
+        cfg.keep_days = get("history_keep_days")
+            .trim()
+            .parse()
+            .map_err(|_| "保持日数が不正です".to_string())?;
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// Firewall editor form -> rules. Rows without the "use" box are
+/// ignored (that is also how a rule is deleted); a used row with
+/// every match field empty is an intentional drop/accept-all.
+fn parse_fw_form(form: &HashMap<String, String>) -> Result<Vec<ops2::VmFwRule>, String> {
+    let get = |k: String| form.get(&k).cloned().unwrap_or_default();
+    let count: usize = form
+        .get("fw_count")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+        .min(64);
+    let mut rules = Vec::new();
+    for i in 0..count {
+        if !form.contains_key(&format!("fw{i}_use")) {
+            continue;
+        }
+        let rule = ops2::VmFwRule {
+            enabled: form.contains_key(&format!("fw{i}_enabled")),
+            direction: get(format!("fw{i}_direction")).trim().to_string(),
+            action: get(format!("fw{i}_action")).trim().to_string(),
+            proto: get(format!("fw{i}_proto")).trim().to_string(),
+            src: get(format!("fw{i}_src")).trim().to_string(),
+            dst: get(format!("fw{i}_dst")).trim().to_string(),
+            dst_port: get(format!("fw{i}_port")).trim().to_string(),
+            note: get(format!("fw{i}_note")).trim().to_string(),
+        };
+        rule.validate()
+            .map_err(|e| format!("ルール{}: {e}", rules.len() + 1))?;
+        rules.push(rule);
+    }
+    if rules.len() > 64 {
+        return Err("ファイアウォールルールは1VMあたり64件までです".into());
+    }
+    Ok(rules)
+}
+
+/// GET /api/history body. `range=1h|6h|24h|7d|30d|all` or an
+/// explicit `from`/`to` unix range (0 = unbounded).
+fn history_json_for_query(query: &str) -> String {
+    let now = state::unix_now();
+    let mut from = query_get(query, "from")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let to = query_get(query, "to")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if from == 0 {
+        let span = match query_get(query, "range").as_deref() {
+            Some("1h") => 3600,
+            Some("6h") => 6 * 3600,
+            Some("7d") => 7 * 86400,
+            Some("30d") => 30 * 86400,
+            Some("all") => 0,
+            _ => 86400,
+        };
+        if span > 0 {
+            from = now - span;
+        }
+    }
+    let samples = ops2::load_history(&vm::data_dir());
+    ops2::history_json(&samples, from, to)
+}
+
+fn setup_step_link(id: &str) -> &'static str {
+    match id {
+        "install" => "/host#installer",
+        "admin" => "/accounts",
+        "network" | "nic_roles" => "/host#bridges",
+        "kvm" => "/host#kvm",
+        "vm" => "/create",
+        "backup" | "ext_backup" => "/backup#external",
+        "media" => "/media",
+        "backup_schedule" => "/host#network",
+        "notify" => "/host#notify",
+        _ => "/host#setup",
+    }
+}
+
+/// First-run setup progress (dashboard compact / host full).
+fn setup_card(csrf: &str, full: bool) -> String {
+    let settings = settings::get();
+    let facts = ops2::collect_setup_facts(
+        &settings.notify,
+        &settings.ext_backup,
+        settings.setup_ack_kvm_tcg,
+    );
+    let progress = ops2::evaluate_setup(&facts);
+    if progress.complete && !full {
+        return format!(
+            "<div class=\"card\" id=\"setup\"><h2>セットアップ</h2>\
+<p class=\"meta\">必須項目は完了しています（{}/{}）。詳細は<a href=\"/host#setup\">ホスト画面</a>で確認できます。</p></div>",
+            progress.required_done, progress.required_total
+        );
+    }
+    let mut rows = String::new();
+    for step in &progress.steps {
+        if !full && step.done && !step.required {
+            continue;
+        }
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}{}</td><td>{}</td><td>{}</td></tr>",
+            if step.done { "✓ 完了" } else { "未完了" },
+            esc(&step.label),
+            if step.required {
+                " <span class=\"meta\">（必須）</span>"
+            } else {
+                " <span class=\"meta\">（推奨）</span>"
+            },
+            esc(&step.detail),
+            if step.done {
+                String::new()
+            } else {
+                format!(
+                    "{} <a href=\"{}\">設定する</a>",
+                    esc(&step.hint),
+                    setup_step_link(step.id)
+                )
+            }
+        ));
+    }
+    let live_guide = if facts.live_mode {
+        "<div class=\"err\"><b>ライブモードから内蔵ディスクへの引っ越し</b><br>\
+1. 稼働中のVMを全て停止してください（インストール中はVMを起動できません）。<br>\
+2. <a href=\"/host#installer\">ホスト画面のインストーラー</a>で対象の内蔵ディスクを選び、\
+「現在のデータを移行する」にチェックが入っていることを確認してください（設定・VM・証明書が移行されます）。<br>\
+3. 確認チェックと INSTALL の入力をしてインストールを開始し、完了まで待ってください（対象ディスクは全消去されます）。<br>\
+4. インストール完了後、ISO/USBを抜いて内蔵ディスクから再起動してください。\
+再起動後にこの進捗の「内蔵ディスクへインストール」が完了になっていれば引っ越し成功です。<br>\
+注意: ライブモードのまま再起動すると、移行していない変更は消えます。</div>"
+            .to_string()
+    } else if !facts.installed {
+        "<div class=\"err\">データがRAMのみです。再起動で設定・VMが消えるため、\
+<a href=\"/host#installer\">インストーラー</a>から内蔵ディスクへインストールしてください\
+（データ移行チェックで現在の設定・VMを引き継げます）。</div>"
+            .to_string()
+    } else {
+        String::new()
+    };
+    let ack_form = if full && !facts.kvm_ready && is_admin() {
+        if settings.setup_ack_kvm_tcg {
+            format!(
+                "<form class=\"inline\" method=\"post\" action=\"/host/setup-ack\">{}\
+<input type=\"hidden\" name=\"ack_tcg\" value=\"0\">\
+<button type=\"submit\">TCG運用の確認を取り消す</button></form>",
+                csrf_input(csrf)
+            )
+        } else {
+            format!(
+                "<form class=\"inline\" method=\"post\" action=\"/host/setup-ack\">{}\
+<input type=\"hidden\" name=\"ack_tcg\" value=\"1\">\
+<button type=\"submit\">TCGのまま使うことを確認済みにする</button></form> \
+<span class=\"meta\">KVMを有効化できる場合は<a href=\"/host#kvm\">KVMガイド</a>を先に確認してください。</span>",
+                csrf_input(csrf)
+            )
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "<div class=\"card\" id=\"setup\"><h2>セットアップ進捗（必須 {}/{}、{}%）</h2>\
+<div class=\"bar\"><i style=\"width:{}%\"></i></div>{live_guide}\
+<table class=\"datagrid\"><tr><th>状態</th><th>項目</th><th>現在</th><th>案内</th></tr>{rows}</table>\
+<p>{ack_form}</p></div>",
+        progress.required_done,
+        progress.required_total,
+        progress.percent,
+        progress.percent
+    )
+}
+
+/// KVM troubleshooting guide (per-cause, from ops2::kvm_guide).
+fn kvm_card() -> String {
+    let probe = vm::kvm_probe();
+    let virt = crate::hostdev::virt_info();
+    let lines: Vec<String> = ops2::kvm_guide(&probe, &virt)
+        .iter()
+        .map(|line| format!("<li>{}</li>", esc(line)))
+        .collect();
+    format!(
+        "<div class=\"card\" id=\"kvm\"><h2>KVMガイド</h2>\
+<p class=\"meta\">現在の状態: {} / {}</p><ul>{}</ul></div>",
+        esc(&probe.reason()),
+        esc(&virt.summary()),
+        lines.join("")
+    )
+}
+
+/// Diagnostic bundle card (admin only; download is admin-gated
+/// in role_gate as well).
+fn diag_card(csrf: &str) -> String {
+    if !is_admin() {
+        return String::new();
+    }
+    let status = job_status_html(&DIAG_JOB, &|name| {
+        if diag_bundle_path(name).is_some() {
+            format!(
+                "診断バンドル <code>{}</code> を生成しました。\
+<a class=\"btn primary\" href=\"/host/diag/download?name={}\">ダウンロード</a>",
+                esc(name),
+                esc(&url_encode(name))
+            )
+        } else {
+            format!("診断バンドル <code>{}</code> を生成しました。", esc(name))
+        }
+    });
+    let mut bundles = String::new();
+    let dir = vm::data_dir().join("diag");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut files: Vec<(String, u64)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("yadoos-diag-") && name.ends_with(".zip") {
+                    Some((name, e.metadata().map(|m| m.len()).unwrap_or(0)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, size) in files.iter().take(5) {
+            bundles.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td>\
+<td><a class=\"btn\" href=\"/host/diag/download?name={}\">ダウンロード</a></td></tr>",
+                esc(name),
+                vm::fmt_bytes(*size),
+                esc(&url_encode(name))
+            ));
+        }
+    }
+    let bundles_table = if bundles.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<table class=\"datagrid\"><tr><th>生成済みバンドル</th><th>サイズ</th><th></th></tr>{bundles}</table>"
+        )
+    };
+    format!(
+        "<div class=\"card\" id=\"diag\"><h2>診断バンドル</h2>{status}\
+<p class=\"meta\">ホスト情報・設定（秘密情報はマスク）・ログ・VM一覧をzipにまとめます。\
+不具合報告や実機確認に使ってください。パスワード・トークン・Webhook URL等は含まれません。</p>\
+<form method=\"post\" action=\"/host/diag\">{}{}{}\
+<p><button class=\"primary\" type=\"submit\">診断バンドルを生成</button></p></form>{bundles_table}</div>",
+        csrf_input(csrf),
+        frow_note(
+            "IP/MACマスク",
+            "<label><input type=\"checkbox\" name=\"mask_ip_mac\"> IPアドレスとMACアドレスも伏せる（共有用）</label>",
+            "通常は秘密情報だけをマスクします。外部へ渡す場合はチェックしてください。",
+        ),
+        frow_note(
+            "ログ行数",
+            "<input name=\"log_lines\" type=\"number\" min=\"0\" max=\"5000\" value=\"0\" style=\"width:110px\"> 行（0=既定200行）",
+            "",
+        ),
+    )
+}
+
+fn notify_event_label(kind: &str) -> &'static str {
+    match kind {
+        "alert" => "ホスト異常アラート（容量/温度/SMART等）",
+        "backup_ok" => "バックアップ成功",
+        "backup_fail" => "バックアップ失敗",
+        "vm_crash" => "VMクラッシュ",
+        "update" => "OSアップデート/ロールバック",
+        _ => "テスト",
+    }
+}
+
+/// Notification settings (admin only; secrets never rendered).
+fn notify_card(csrf: &str) -> String {
+    if !is_admin() {
+        return "<div class=\"card\" id=\"notify\"><h2>通知</h2>\
+<p class=\"meta\">通知設定は管理者アカウントでのみ変更できます。</p></div>"
+            .to_string();
+    }
+    let cfg = settings::get().notify;
+    let status = job_status_html(&NOTIFY_JOB, &|text| esc(text).replace('\n', "<br>"));
+    let secret_note = |set: bool| {
+        if set {
+            "設定済み（空欄で現在の値を維持、削除は右のチェック）"
+        } else {
+            "未設定"
+        }
+    };
+    let mut event_checks = String::new();
+    for kind in ops2::NOTIFY_EVENTS.iter().filter(|k| **k != "test") {
+        let checked = cfg.events.is_empty() || cfg.events.iter().any(|e| e == kind);
+        event_checks.push_str(&format!(
+            "<label>{} {}</label> ",
+            check_input(&format!("notify_event_{kind}"), checked, false),
+            notify_event_label(kind)
+        ));
+    }
+    format!(
+        "<div class=\"card\" id=\"notify\"><h2>通知（Webhook / メール）</h2>{status}\
+<p class=\"meta\">現在の設定: {}</p>\
+<form method=\"post\" action=\"/host/notify\">{}{}{}{}{}{}{}{}{}{}{}{}{}\
+<p><button class=\"primary\" type=\"submit\">通知設定を保存</button> \
+<button type=\"submit\" formaction=\"/host/notify/test\">保存してテスト送信</button></p>\
+<p class=\"meta\">テスト送信は保存した設定で実際に送ります（結果はこの画面に表示）。\
+Webhook URL・認証ヘッダ・SMTPパスワードは画面に再表示されません。</p></form></div>",
+        esc(&cfg.summary()),
+        csrf_input(csrf),
+        frow(
+            "通知",
+            &format!(
+                "<label>{} 有効にする</label>",
+                check_input("notify_enabled", cfg.enabled, false)
+            ),
+        ),
+        frow_note(
+            "Webhook URL",
+            &format!(
+                "<input name=\"webhook_url\" type=\"password\" autocomplete=\"off\" \
+placeholder=\"{}\" style=\"width:100%;max-width:520px\"> \
+<label><input type=\"checkbox\" name=\"clear_webhook_url\"> 削除</label>",
+                secret_note(cfg.has_webhook())
+            ),
+            "Discord/SlackのIncoming Webhook、または汎用JSON受け口のURL（https推奨）。トークンを含むため秘密情報として扱います。",
+        ),
+        frow(
+            "Webhook形式",
+            &select_html(
+                "webhook_format",
+                &cfg.webhook_format,
+                &[
+                    ("generic", "汎用JSON"),
+                    ("discord", "Discord"),
+                    ("slack", "Slack"),
+                ],
+                false,
+            ),
+        ),
+        frow_note(
+            "Webhook認証ヘッダ",
+            &format!(
+                "<input name=\"webhook_auth\" type=\"password\" autocomplete=\"off\" \
+placeholder=\"{}\" style=\"width:100%;max-width:520px\"> \
+<label><input type=\"checkbox\" name=\"clear_webhook_auth\"> 削除</label>",
+                secret_note(!cfg.webhook_auth.is_empty())
+            ),
+            "Authorizationヘッダの値（例 Bearer …）。不要なら空欄。",
+        ),
+        frow_note(
+            "SMTPホスト / ポート",
+            &format!(
+                "<span class=\"inline-fields\">\
+<input name=\"smtp_host\" value=\"{}\" placeholder=\"smtp.example.com\" style=\"width:240px\"> \
+<input name=\"smtp_port\" type=\"number\" min=\"0\" max=\"65535\" value=\"{}\" style=\"width:100px\"> \
+<span class=\"meta\">ポート0=方式ごとの既定（587/465/25）、現在 {}</span></span>",
+                esc(&cfg.smtp_host),
+                cfg.smtp_port,
+                cfg.smtp_effective_port()
+            ),
+            "",
+        ),
+        frow(
+            "SMTPセキュリティ",
+            &select_html(
+                "smtp_security",
+                &cfg.smtp_security,
+                &[
+                    ("starttls", "STARTTLS（推奨）"),
+                    ("tls", "TLS（暗黙）"),
+                    ("none", "なし（パスワード送信不可）"),
+                ],
+                false,
+            ),
+        ),
+        frow(
+            "SMTPユーザー",
+            &format!(
+                "<input name=\"smtp_user\" value=\"{}\" autocomplete=\"off\" style=\"width:280px\">",
+                esc(&cfg.smtp_user)
+            ),
+        ),
+        frow_note(
+            "SMTPパスワード",
+            &format!(
+                "<input name=\"smtp_password\" type=\"password\" autocomplete=\"new-password\" \
+placeholder=\"{}\" style=\"width:280px\"> \
+<label><input type=\"checkbox\" name=\"clear_smtp_password\"> 削除</label>",
+                secret_note(!cfg.smtp_password.is_empty())
+            ),
+            "",
+        ),
+        frow(
+            "送信元アドレス",
+            &format!(
+                "<input name=\"smtp_from\" value=\"{}\" placeholder=\"yadoos@example.com\" style=\"width:280px\">",
+                esc(&cfg.smtp_from)
+            ),
+        ),
+        frow_note(
+            "宛先アドレス",
+            &format!(
+                "<input name=\"smtp_to\" value=\"{}\" placeholder=\"admin@example.com\" style=\"width:100%;max-width:520px\">",
+                esc(&cfg.smtp_to)
+            ),
+            "複数はカンマ区切り。",
+        ),
+        frow_note(
+            "通知するイベント",
+            &event_checks,
+            "全部チェック（または全部外す）と全イベントが対象になります。",
+        ),
+        frow_note(
+            "最低レベル / クールダウン",
+            &format!(
+                "<span class=\"inline-fields\">{} \
+<input name=\"cooldown_secs\" type=\"number\" min=\"0\" max=\"604800\" value=\"{}\" style=\"width:110px\"> 秒</span>",
+                select_html(
+                    "min_level",
+                    &cfg.min_level,
+                    &[
+                        ("info", "info以上（全部）"),
+                        ("warn", "warn以上"),
+                        ("crit", "critのみ"),
+                    ],
+                    false,
+                ),
+                cfg.cooldown_secs
+            ),
+            "同じ種類・同じ題名の通知はクールダウン中は繰り返し送りません。",
+        ),
+    )
+}
+
+/// External backup card (backup page): candidate devices,
+/// settings form, manual run with result display. Admin only.
+fn ext_backup_card(csrf: &str) -> String {
+    if !is_admin() {
+        return "<div class=\"card\" id=\"external\"><h2>外部バックアップ</h2>\
+<p class=\"meta\">外部バックアップの設定と実行は管理者アカウントでのみ行えます。</p></div>"
+            .to_string();
+    }
+    let cfg = settings::get().ext_backup;
+    let candidates = ops2::list_ext_candidates();
+    let status = job_status_html(&EXT_BACKUP_JOB, &|text| esc(text).replace('\n', "<br>"));
+    let mut rows = String::new();
+    for c in &candidates {
+        rows.push_str(&format!(
+            "<tr><td><code>/dev/{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}{}{}</td></tr>",
+            esc(&c.device),
+            if c.label.is_empty() {
+                "-".to_string()
+            } else {
+                esc(&c.label)
+            },
+            esc(&c.fstype),
+            if c.size_bytes > 0 {
+                vm::fmt_bytes(c.size_bytes)
+            } else {
+                "-".to_string()
+            },
+            if c.usb { "USB " } else { "" },
+            if c.removable { "リムーバブル " } else { "" },
+            if c.mounted_at.is_empty() {
+                "未マウント".to_string()
+            } else {
+                format!("マウント中: {}", esc(&c.mounted_at))
+            },
+        ));
+    }
+    if candidates.is_empty() {
+        rows = "<tr><td colspan=\"5\" class=\"meta\">候補デバイスがありません（USBディスク/メモリを挿して再読み込みしてください。対応FS: ext4 / exFAT / NTFS / FAT32）</td></tr>".into();
+    }
+    let device_labels: Vec<String> = candidates
+        .iter()
+        .map(|c| {
+            format!(
+                "/dev/{}（{} / {} / {}）",
+                c.device,
+                if c.label.is_empty() { "ラベルなし" } else { &c.label },
+                c.fstype,
+                vm::fmt_bytes(c.size_bytes)
+            )
+        })
+        .collect();
+    let mut device_opts: Vec<(&str, &str)> = vec![("", "（デバイスを選択）")];
+    for (c, label) in candidates.iter().zip(device_labels.iter()) {
+        device_opts.push((&c.device, label));
+    }
+    if !cfg.device.is_empty() && !candidates.iter().any(|c| c.device == cfg.device) {
+        device_opts.push((&cfg.device, &cfg.device));
+    }
+    let fat_warn = candidates
+        .iter()
+        .find(|c| c.device == cfg.device && c.fstype == "vfat")
+        .map(|_| {
+            "<div class=\"err\">選択中のデバイスはFAT32です。4GiBを超えるバックアップは保存できません。exFATかext4を推奨します。</div>"
+        })
+        .unwrap_or("");
+    format!(
+        "<div class=\"card\" id=\"external\"><h2>外部バックアップ（USB等へコピー）</h2>{status}{fat_warn}\
+<p class=\"meta\">バックアップアーカイブを外部デバイスへコピーし、SHA-256で検証して世代整理します。\
+本体ディスクが壊れても残るよう、定期的に外部へ逃がしてください。実行時は自動でマウントし、完了後にアンマウントします（取り外せます）。</p>\
+<table class=\"datagrid\"><tr><th>候補デバイス</th><th>ラベル</th><th>FS</th><th>容量</th><th>状態</th></tr>{rows}</table>\
+<form method=\"post\" action=\"/backup/external/settings\" style=\"margin-top:12px\">{}{}{}{}{}{}{}\
+<p><button class=\"primary\" type=\"submit\">外部バックアップ設定を保存</button> \
+<button type=\"submit\" formaction=\"/backup/external\">保存して今すぐ外部バックアップ</button></p>\
+<p class=\"meta\">今すぐ実行は「自動外部バックアップ」が無効でも実行します。結果はこの画面に表示されます。</p></form></div>",
+        csrf_input(csrf),
+        frow(
+            "自動外部バックアップ",
+            &format!(
+                "<label>{} 有効にする</label>",
+                check_input("ext_enabled", cfg.enabled, false)
+            ),
+        ),
+        frow_note(
+            "方式",
+            &select_html(
+                "ext_mode",
+                &cfg.mode,
+                &[
+                    ("usb", "USB/ブロックデバイス（自動マウント）"),
+                    ("dir", "マウント済みフォルダ（絶対パス）"),
+                ],
+                false,
+            ),
+            "NFS/SMBは現在のイメージにモジュールが無いため未対応です（マウント済みフォルダ方式で代替できます）。",
+        ),
+        frow(
+            "デバイス",
+            &select_html("ext_device", &cfg.device, &device_opts, false),
+        ),
+        frow_note(
+            "フォルダ（dir方式）",
+            &format!(
+                "<input name=\"ext_dir\" value=\"{}\" placeholder=\"/mnt/share\" style=\"width:320px\">",
+                esc(&cfg.dir)
+            ),
+            "データパーティション内は指定できません（同じディスクへのコピーは外部バックアップになりません）。",
+        ),
+        frow_note(
+            "サブフォルダ / 保持世代",
+            &format!(
+                "<span class=\"inline-fields\">\
+<input name=\"ext_subdir\" value=\"{}\" style=\"width:200px\"> \
+<input name=\"ext_keep\" type=\"number\" min=\"0\" max=\"100\" value=\"{}\" style=\"width:90px\"> 世代（VM/設定ごと、0=無制限）</span>",
+                esc(&cfg.subdir),
+                cfg.keep
+            ),
+            "",
+        ),
+        frow(
+            "オプション",
+            &format!(
+                "<span class=\"inline-fields\">\
+<label>{} バックアップ作成後に自動コピー</label>\
+<label>{} 設定バックアップも含める</label></span>",
+                check_input("ext_after_backup", cfg.after_backup, false),
+                check_input("ext_include_config", cfg.include_config, false)
+            ),
+        ),
+    )
+}
+
+fn history_settings_card(csrf: &str) -> String {
+    let cfg = settings::get().history;
+    if !is_admin() {
+        return format!(
+            "<div class=\"card\"><h2>履歴設定</h2><p class=\"meta\">記録: {} / 間隔{}秒 / 保持{}日（変更は管理者のみ）</p></div>",
+            if cfg.enabled { "有効" } else { "無効" },
+            cfg.interval_secs,
+            cfg.keep_days
+        );
+    }
+    format!(
+        "<div class=\"card\" id=\"history-settings\"><h2>履歴設定</h2>\
+<form method=\"post\" action=\"/host/history-settings\">{}{}{}{}\
+<p><button class=\"primary\" type=\"submit\">履歴設定を保存</button></p>\
+<p class=\"meta\">直近24時間は全サンプル、それより古い分は10分平均に圧縮して保持します。</p></form></div>",
+        csrf_input(csrf),
+        frow(
+            "記録",
+            &format!(
+                "<label>{} リソース履歴を記録する</label>",
+                check_input("history_enabled", cfg.enabled, false)
+            ),
+        ),
+        frow(
+            "記録間隔",
+            &format!(
+                "<input name=\"history_interval_secs\" type=\"number\" min=\"10\" max=\"3600\" value=\"{}\" style=\"width:110px\"> 秒（10〜3600）",
+                cfg.interval_secs
+            ),
+        ),
+        frow(
+            "保持期間",
+            &format!(
+                "<input name=\"history_keep_days\" type=\"number\" min=\"1\" max=\"90\" value=\"{}\" style=\"width:110px\"> 日（1〜90）",
+                cfg.keep_days
+            ),
+        ),
+    )
+}
+
+const HISTORY_JS: &str = r#"<script>
+(function(){
+var range='24h';
+var buttons=Array.prototype.slice.call(document.querySelectorAll('[data-history-range]'));
+var status=document.getElementById('history-status');
+function series(samples,key){return samples.map(function(s){return [s.t,s[key]];});}
+function rate(samples,key){
+  var out=[];
+  for(var i=1;i<samples.length;i++){
+    var dt=samples[i].t-samples[i-1].t;
+    if(dt<=0)continue;
+    var diff=samples[i][key]-samples[i-1][key];
+    if(diff<0)diff=0;
+    out.push([samples[i].t,diff/dt*8/1000000]);
+  }
+  return out;
+}
+function draw(id,title,lines){
+  var canvas=document.getElementById(id);
+  if(!canvas)return;
+  var w=canvas.clientWidth||860,h=180;
+  canvas.width=w;canvas.height=h;
+  var ctx=canvas.getContext('2d');
+  ctx.clearRect(0,0,w,h);
+  ctx.fillStyle='#454545';ctx.font='12px sans-serif';
+  ctx.fillText(title,6,14);
+  var all=[];
+  lines.forEach(function(l){l.data.forEach(function(p){if(p[1]!==null&&p[1]!==undefined)all.push(p);});});
+  if(!all.length){
+    ctx.fillStyle='#737373';
+    ctx.fillText('データがまだありません（記録が始まると表示されます）',6,44);
+    return;
+  }
+  var t0=Math.min.apply(null,all.map(function(p){return p[0];}));
+  var t1=Math.max.apply(null,all.map(function(p){return p[0];}));
+  var vmax=0;
+  all.forEach(function(p){if(p[1]>vmax)vmax=p[1];});
+  if(vmax<=0)vmax=1;
+  vmax*=1.15;
+  var left=52,right=10,top=24,bottom=22;
+  ctx.strokeStyle='#d9d9d9';ctx.fillStyle='#737373';
+  for(var g=0;g<=4;g++){
+    var y=top+(h-top-bottom)*g/4;
+    ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(w-right,y);ctx.stroke();
+    ctx.fillText((vmax*(1-g/4)).toFixed(vmax<10?1:0),6,y+4);
+  }
+  function fmtTime(t){
+    var d=new Date(t*1000);
+    function p(n){return (n<10?'0':'')+n;}
+    return p(d.getMonth()+1)+'/'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes());
+  }
+  ctx.fillText(fmtTime(t0),left,h-6);
+  var end=fmtTime(t1);
+  ctx.fillText(end,w-right-ctx.measureText(end).width,h-6);
+  lines.forEach(function(line,li){
+    ctx.strokeStyle=line.color;ctx.lineWidth=1.6;ctx.beginPath();
+    var started=false;
+    line.data.forEach(function(p){
+      if(p[1]===null||p[1]===undefined){started=false;return;}
+      var x=left+(w-left-right)*(t1>t0?(p[0]-t0)/(t1-t0):0);
+      var y=top+(h-top-bottom)*(1-p[1]/vmax);
+      if(!started){ctx.moveTo(x,y);started=true;}else{ctx.lineTo(x,y);}
+    });
+    ctx.stroke();
+    ctx.fillStyle=line.color;
+    ctx.fillText(line.label,left+li*150,14);
+  });
+}
+function load(){
+  if(status)status.textContent='読み込み中…';
+  fetch('/api/history?range='+encodeURIComponent(range),{credentials:'same-origin'})
+    .then(function(r){return r.json();})
+    .then(function(data){
+      var s=data.samples||[];
+      draw('chart-cpu','CPU % / load',[
+        {label:'CPU使用率 %',color:'#0079b8',data:series(s,'cpu')},
+        {label:'load1',color:'#c92100',data:series(s,'load')}
+      ]);
+      draw('chart-mem','メモリ / データ領域 %',[
+        {label:'メモリ使用率 %',color:'#62a420',data:series(s,'mem')},
+        {label:'データ領域 %',color:'#7a4fa3',data:series(s,'data')}
+      ]);
+      draw('chart-net','ネットワークIO Mbps',[
+        {label:'受信 Mbps',color:'#0079b8',data:rate(s,'rx')},
+        {label:'送信 Mbps',color:'#e08a00',data:rate(s,'tx')}
+      ]);
+      draw('chart-temp','温度 ℃ / 稼働VM',[
+        {label:'最高温度 ℃',color:'#c92100',data:series(s,'temp')},
+        {label:'稼働VM台数',color:'#454545',data:series(s,'running')}
+      ]);
+      if(status){
+        status.textContent=s.length?
+          ('サンプル '+s.length+'件（期間 '+range+'）'):
+          'この期間のサンプルはまだありません。記録間隔ごとに増えます。';
+      }
+    })
+    .catch(function(e){
+      if(status)status.textContent='履歴の取得に失敗しました: '+e;
+    });
+}
+buttons.forEach(function(btn){
+  btn.addEventListener('click',function(){
+    range=btn.getAttribute('data-history-range');
+    buttons.forEach(function(b){b.classList.toggle('primary',b===btn);});
+    load();
+  });
+});
+var refresh=document.getElementById('history-refresh');
+if(refresh)refresh.addEventListener('click',load);
+load();
+})();
+</script>"#;
+
+fn metrics_history_page(req: &Request, csrf: &str) -> String {
+    let samples = ops2::load_history(&vm::data_dir());
+    let latest = samples.last().map(|s| {
+        format!(
+            "最新サンプル: {} / CPU {} / メモリ {:.1}% / データ {:.1}% / load {:.2} / 稼働VM {}/{}台",
+            fmt_unix_jst(s.unix),
+            s.cpu_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".into()),
+            s.mem_used_pct,
+            s.data_used_pct,
+            s.load1,
+            s.vms_running,
+            s.vms_total
+        )
+    });
+    let inner = format!(
+        "{}<h1>リソース履歴</h1>\
+<p class=\"sub\">ホストのCPU・メモリ・ネットワークIO・温度の履歴です。JSONは <code>GET /api/history?range=24h</code>（1h/6h/24h/7d/30d/all、または from/to）でも取得できます。VMごとのCPU/RSSもJSONの vms に含まれます。</p>\
+<div class=\"card\"><div class=\"actions\" style=\"margin-bottom:10px\">\
+<button type=\"button\" data-history-range=\"1h\">1時間</button>\
+<button type=\"button\" data-history-range=\"6h\">6時間</button>\
+<button type=\"button\" class=\"primary\" data-history-range=\"24h\">24時間</button>\
+<button type=\"button\" data-history-range=\"7d\">7日</button>\
+<button type=\"button\" data-history-range=\"30d\">30日</button>\
+<button type=\"button\" id=\"history-refresh\">再読み込み</button></div>\
+<p class=\"meta\" id=\"history-status\">読み込み中…</p>\
+<p class=\"meta\">{}</p>\
+<canvas id=\"chart-cpu\" style=\"width:100%;height:180px\"></canvas>\
+<canvas id=\"chart-mem\" style=\"width:100%;height:180px\"></canvas>\
+<canvas id=\"chart-net\" style=\"width:100%;height:180px\"></canvas>\
+<canvas id=\"chart-temp\" style=\"width:100%;height:180px\"></canvas></div>{}{}",
+        flash_html(req),
+        esc(&latest.unwrap_or_else(|| "サンプルはまだありません".into())),
+        history_settings_card(csrf),
+        HISTORY_JS
+    );
+    page_at("リソース履歴", "metrics-history", &inner)
+}
+
+/// Per-VM firewall editor (VM page). Saving applies the whole
+/// nftables ruleset immediately, including while the VM runs.
+fn vm_firewall_card(id: u32, def: &VmDef, csrf: &str) -> String {
+    let warnings = ops2::fw_warnings(def, &def.fw_rules);
+    let (applied_ok, drop_count) = ops2::vm_firewall_status();
+    let bridged = def.nics.iter().filter(|n| n.mode == "bridge").count();
+    let nat = def.nics.len().saturating_sub(bridged);
+    let mut warn_html = String::new();
+    if nat > 0 {
+        warn_html.push_str(&format!(
+            "<div class=\"err\">NAT（user-mode）NICが{nat}枚あります。NAT経由の通信はホストのnftablesを通らないため、ファイアウォールはブリッジNICにだけ適用されます。NATのまま制限したい場合はブリッジ接続へ変更してください。</div>"
+        ));
+    }
+    for w in &warnings {
+        warn_html.push_str(&format!("<div class=\"err\">警告: {}</div>", esc(w)));
+    }
+    let blank_rows = if def.fw_rules.len() >= 64 {
+        0
+    } else {
+        4.min(64 - def.fw_rules.len())
+    };
+    let row_count = def.fw_rules.len() + blank_rows;
+    let mut rows = String::new();
+    for i in 0..row_count {
+        let rule = def.fw_rules.get(i).cloned().unwrap_or_default();
+        let used = i < def.fw_rules.len();
+        rows.push_str(&format!(
+            "<div class=\"slot\"><h4>ルール {}{}</h4>\
+<div class=\"inline-fields\">\
+<label>{} このルールを使う</label>\
+<label>{} 有効</label> {} {} {}\
+<label>送信元 <input name=\"fw{i}_src\" value=\"{}\" placeholder=\"192.168.1.0/24\" style=\"width:150px\"></label>\
+<label>宛先 <input name=\"fw{i}_dst\" value=\"{}\" placeholder=\"203.0.113.0/24\" style=\"width:150px\"></label>\
+<label>宛先ポート <input name=\"fw{i}_port\" value=\"{}\" placeholder=\"443 / 8000-8010\" style=\"width:120px\"></label>\
+<label>メモ <input name=\"fw{i}_note\" value=\"{}\" maxlength=\"128\" style=\"width:180px\"></label>\
+</div>{}</div>",
+            i + 1,
+            if used {
+                format!("（{}）", esc(&rule.describe()))
+            } else {
+                "（新規）".to_string()
+            },
+            check_input(&format!("fw{i}_use"), used, false),
+            check_input(&format!("fw{i}_enabled"), rule.enabled, false),
+            select_html(
+                &format!("fw{i}_direction"),
+                &rule.direction,
+                &[
+                    ("out", "送信（ゲスト→外）"),
+                    ("in", "受信（外→ゲスト）"),
+                    ("both", "送受信"),
+                ],
+                false,
+            ),
+            select_html(
+                &format!("fw{i}_action"),
+                &rule.action,
+                &[("drop", "拒否"), ("accept", "許可（例外）")],
+                false,
+            ),
+            select_html(
+                &format!("fw{i}_proto"),
+                &rule.proto,
+                &[
+                    ("any", "全プロトコル"),
+                    ("tcp", "TCP"),
+                    ("udp", "UDP"),
+                    ("icmp", "ICMP"),
+                ],
+                false,
+            ),
+            esc(&rule.src),
+            esc(&rule.dst),
+            esc(&rule.dst_port),
+            esc(&rule.note),
+            if used {
+                "<p class=\"meta\">削除するには「このルールを使う」のチェックを外して保存してください。</p>"
+            } else {
+                "<p class=\"meta\">使う場合はチェックを入れてください。送信元・宛先・ポートが全部空欄の拒否ルールは全通信拒否になります。</p>"
+            },
+        ));
+    }
+    format!(
+        "<div class=\"card\" id=\"firewall\"><h2>ファイアウォール（VM単位）</h2>{warn_html}\
+<p class=\"meta\">既定は全許可で、ここに書いたルールだけが上から順に適用されます（先に一致したルールが勝ちます）。\
+「許可」は後ろの広い「拒否」に対する例外用です。保存すると即時適用されます（VM再起動不要、稼働中でも可）。\
+現在の適用状態: {} / 拒否ルール{}件。ブリッジNIC {}枚 / NAT NIC {}枚。</p>\
+<form method=\"post\" action=\"/vm/firewall\">{}\
+<input type=\"hidden\" name=\"id\" value=\"{id}\">\
+<input type=\"hidden\" name=\"fw_count\" value=\"{row_count}\">{rows}\
+<p><button class=\"primary\" type=\"submit\">ファイアウォールを保存して適用</button></p></form></div>",
+        if applied_ok {
+            "適用済み"
+        } else {
+            "未適用または適用失敗（ログを確認）"
+        },
+        drop_count,
+        bridged,
+        nat,
+        csrf_input(csrf),
+    )
+}
+
+/// Secure Boot / TPM state + NVRAM/TPM reset (stopped only,
+/// RESET confirmation).
+fn vm_secboot_card(id: u32, def: &VmDef, running: bool, csrf: &str) -> String {
+    let dir = vm::vm_dir(&vm::data_dir(), id);
+    let nvram = dir.join("nvram.fd");
+    let cfg = secboot::SecBootCfg::new(
+        def.secure_boot,
+        secboot::TpmKind::parse(&def.tpm).unwrap_or_default(),
+    );
+    let vars_text = if nvram.is_file() {
+        match std::fs::read(&nvram)
+            .ok()
+            .and_then(|bytes| secboot::inspect_vars(&bytes).ok())
+        {
+            Some(info) => format!(
+                "あり（変数{}件 / PK {} / KEK {} / db {} / dbx {} / SecureBootEnable {}）",
+                info.var_count,
+                if info.has_pk { "あり" } else { "なし" },
+                if info.has_kek { "あり" } else { "なし" },
+                if info.has_db { "あり" } else { "なし" },
+                if info.has_dbx { "あり" } else { "なし" },
+                match info.secure_boot_enable {
+                    Some(true) => "有効",
+                    Some(false) => "無効",
+                    None => "不明",
+                }
+            ),
+            None => "あり（内容を解析できませんでした）".to_string(),
+        }
+    } else {
+        "まだありません（次回UEFI起動時に作成）".to_string()
+    };
+    let tpm_text = if cfg.tpm == secboot::TpmKind::None {
+        "無効（設定でTPMを選ぶと有効になります）".to_string()
+    } else {
+        format!(
+            "{} / 状態: {} / swtpm: {}",
+            cfg.tpm.as_str(),
+            if secboot::tpm_state_exists(&dir, &cfg) {
+                "あり（TPMの同一性として保持）"
+            } else {
+                "まだありません（次回起動時に作成）"
+            },
+            if secboot::swtpm_binary().exists() {
+                "あり"
+            } else {
+                "見つかりません（起動時にエラーになります）"
+            }
+        )
+    };
+    let disabled = if running { " disabled" } else { "" };
+    format!(
+        "<div class=\"card\" id=\"secboot\"><h2>Secure Boot / TPM</h2>\
+<table class=\"kv\">\
+<tr><th>Secure Boot</th><td>{}</td></tr>\
+<tr><th>TPM</th><td>{}</td></tr>\
+<tr><th>NVRAM</th><td>{}</td></tr></table>\
+<p class=\"meta\">Secure Boot/TPMの切り替えは設定の「Secure Boot / TPM」で行います。\
+切り替えるとNVRAMが作り直され（旧ファイルは nvram.fd.bak）、ブートエントリと登録キーは初期化されます。\
+TPM状態を消すと別のTPMになるため、BitLocker等は回復キーが必要になる場合があります。\
+リセットは停止中のみ、確認欄に RESET の入力が必要です。</p>\
+<form method=\"post\" action=\"/vm/secboot-reset\" class=\"inline-fields\" style=\"margin:6px 0\">{}\
+<input type=\"hidden\" name=\"id\" value=\"{id}\">\
+<label>確認のため RESET と入力 <input name=\"confirm\" style=\"width:110px\"{}></label>\
+<button name=\"action\" value=\"nvram\"{}>NVRAMをリセット</button>\
+<button class=\"danger\" name=\"action\" value=\"tpm\"{}>TPM状態をリセット</button></form>{}</div>",
+        if def.secure_boot {
+            "有効（Microsoftキー登録、x86_64 + UEFI + q35）"
+        } else {
+            "無効"
+        },
+        esc(&tpm_text),
+        esc(&vars_text),
+        csrf_input(csrf),
+        disabled,
+        disabled,
+        disabled,
+        if running {
+            "<p class=\"meta\">稼働中のためリセットできません。停止してから行ってください。</p>"
+        } else {
+            ""
+        },
+    )
+}
+
+fn dashboard_page(req: &Request, csrf: &str) -> String {
     let statuses = vm::statuses();
     let host = vm::host_info();
     let running = statuses.iter().filter(|s| s.running).count();
@@ -3473,6 +5246,7 @@ fn dashboard_page(req: &Request, _csrf: &str) -> String {
         vm::fmt_bytes(host.data_total_bytes),
         vm::fmt_bytes(host.data_free_bytes),
     ));
+    inner.push_str(&setup_card(csrf, false));
     inner.push_str(
         "<div class=\"actions\" style=\"margin-bottom:12px\">\
 <a class=\"btn primary\" href=\"/create\">仮想マシンの作成</a> <a class=\"btn\" href=\"/create#quick\">クイック作成</a> <a class=\"btn\" href=\"/create?preset=lowlatency\">TokiOS向け低遅延で作成</a>\
@@ -3591,6 +5365,69 @@ fn setgroup(title: &str, body: &str) -> String {
 
 /// Shared detailed-settings fields (create / clone / edit), grouped
 /// host-client edit-settings style. Field names are parsed by form_vm().
+/// ROM picker label + guidance per retro machine (towns_rom is
+/// reused as the ROM zip for every retro arch).
+fn retro_rom_label_note(arch: &str) -> (&'static str, String) {
+    match arch {
+        "fmtowns" => (
+            "FM TOWNS ROM（必須）",
+            "FM TOWNS専用。システムROMは著作権物のため同梱していません。「イメージ」からROMセットzip（fmtowns.zip等、fmt_sys.rom/fmt_dos.rom/fmt_fnt.rom/fmt_dic.rom入り）または互換ROMのROMS.zipをアップロードしてここで選んでください。未設定のまま起動すると案内エラーになります。".into(),
+        ),
+        "pc98" => (
+            "PC-98 ROM（任意）",
+            format!(
+                "{}。「イメージ」からROMセットzipをアップロードして選んでください（未設定でも起動できます）。{}",
+                retro::PC98.rom_hint, retro::PC98.note
+            ),
+        ),
+        "x68000" => (
+            "X68000 ROM（必須）",
+            format!(
+                "{}。「イメージ」からROMセットzipをアップロードして選んでください。{}",
+                retro::X68000.rom_hint, retro::X68000.note
+            ),
+        ),
+        "msx" => (
+            "MSX ROM（任意・C-BIOS同梱）",
+            format!(
+                "{}。「イメージ」からROMセットzipをアップロードして選んでください。{}",
+                retro::MSX.rom_hint, retro::MSX.note
+            ),
+        ),
+        _ => (
+            "レトロROM（FM TOWNS/PC-98/X68000/MSX）",
+            "レトロ機（FM TOWNS/PC-98/X68000/MSX）用システムROMのzipです。「イメージ」へアップロードして選んでください。必要かどうかは機種によります（アーキテクチャを選ぶと案内が変わります）。通常のVMでは使いません。".into(),
+        ),
+    }
+}
+
+/// Keep the ROM label/guidance in sync when the arch select in
+/// the same form changes (no page reload).
+fn retro_rom_label_script() -> String {
+    let mut entries = String::new();
+    for arch in ["fmtowns", "pc98", "x68000", "msx"] {
+        let (label, note) = retro_rom_label_note(arch);
+        entries.push_str(&format!(
+            "{}:[{},{}],",
+            crate::json::quoted(arch),
+            crate::json::quoted(label),
+            crate::json::quoted(&note)
+        ));
+    }
+    let (label, note) = retro_rom_label_note("");
+    format!(
+        "<script>(function(){{var f=document.currentScript.closest('form');if(!f)return;\
+var map={{{entries}}};var fallback=[{},{}];\
+var arch=f.querySelector('[name=\"arch\"]');if(!arch)return;\
+function update(){{var v=map[arch.value]||fallback;\
+var l=f.querySelector('.retro-rom-label');if(l)l.textContent=v[0];\
+var n=f.querySelector('.retro-rom-note');if(n)n.textContent=v[1];}}\
+arch.addEventListener('change',update);update();}})();</script>",
+        crate::json::quoted(label),
+        crate::json::quoted(&note)
+    )
+}
+
 fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> String {
     let dis = mode == VmFormMode::EditRunning;
     let mut out = String::new();
@@ -3620,6 +5457,9 @@ fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> Str
                 ("rust-os", "rust-os"),
                 ("dos", "DOS（レガシー）"),
                 ("fmtowns", "FM TOWNS"),
+                ("pc98", "PC-98"),
+                ("x68000", "X68000"),
+                ("msx", "MSX"),
             ],
             dis,
         ),
@@ -3629,23 +5469,47 @@ fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> Str
         body.push_str(&frow_note(
             "アーキテクチャ",
             &select_html("arch", &def.arch, &opts, dis),
-            "x86_64/i386以外はTCGエミュレーション（実機の概ね1/5〜1/20速度、保存・検証用）。FM TOWNSはMAME fmtownsで実行します。変更すると保存時にディスクバス/NIC/ビデオ/ファームウェアへアーキ用プリセットを適用します。",
+            "x86_64/i386以外はTCGエミュレーション（実機の概ね1/5〜1/20速度、保存・検証用）。FM TOWNS/X68000/MSXはMAME、PC-98はDOSBox-Xで実行します。変更すると保存時にディスクバス/NIC/ビデオ/ファームウェアへアーキ用プリセットを適用します。",
         ));
     }
     {
+        // Retro ROM zip (towns_rom reused for PC-98/X68000/MSX).
+        // Label and guidance follow the selected machine; the
+        // inline script below updates them when arch changes.
         let roms: Vec<&vm::MediaFile> = media.iter().filter(|m| m.kind == "rom").collect();
         let labels: Vec<String> = roms.iter()
             .map(|m| format!("{}（{}）", m.name, vm::fmt_bytes(m.size_bytes))).collect();
-        let mut opts: Vec<(&str, &str)> = vec![("", "（未設定：起動できません）")];
+        let mut opts: Vec<(&str, &str)> = vec![("", "（未設定）")];
         for (m, label) in roms.iter().zip(labels.iter()) { opts.push((&m.name, label)); }
         if !def.towns_rom.is_empty() && !roms.iter().any(|m| m.name == def.towns_rom) {
             opts.push((&def.towns_rom, &def.towns_rom));
         }
+        let (rom_label, rom_note) = retro_rom_label_note(&def.arch);
         body.push_str(&frow_note(
-            "FM TOWNS ROM",
+            &format!("<span class=\"retro-rom-label\">{}</span>", esc(rom_label)),
             &select_html("towns_rom", &def.towns_rom, &opts, dis),
-            "FM TOWNS専用。システムROMは著作権物のため同梱していません。「イメージ」からROMセットzip（fmtowns.zip等、fmt_sys.rom/fmt_dos.rom/fmt_fnt.rom/fmt_dic.rom入り）または互換ROMのROMS.zipをアップロードしてここで選んでください。未設定のまま起動すると案内エラーになります。",
+            &format!("<span class=\"retro-rom-note\">{}</span>", esc(&rom_note)),
         ));
+        // MSX cartridge image (retro_cart). Any library file can
+        // be picked; .rom/.mx1 cartridges are the usual case.
+        let carts: Vec<&vm::MediaFile> = media.iter()
+            .filter(|m| m.kind == "cart" || m.name.to_lowercase().ends_with(".bin"))
+            .collect();
+        let cart_labels: Vec<String> = carts.iter()
+            .map(|m| format!("{}（{}）", m.name, vm::fmt_bytes(m.size_bytes))).collect();
+        let mut cart_opts: Vec<(&str, &str)> = vec![("", "（なし）")];
+        for (m, label) in carts.iter().zip(cart_labels.iter()) {
+            cart_opts.push((&m.name, label));
+        }
+        if !def.retro_cart.is_empty() && !carts.iter().any(|m| m.name == def.retro_cart) {
+            cart_opts.push((&def.retro_cart, &def.retro_cart));
+        }
+        body.push_str(&frow_note(
+            "カートリッジ（MSX）",
+            &select_html("retro_cart", &def.retro_cart, &cart_opts, dis),
+            "MSXのカートリッジイメージ（.rom/.mx1等。「イメージ」へアップロードして選んでください）。PC-98/X68000/FM TOWNSでは使いません（フロッピー/CD/HDDは各欄へ）。",
+        ));
+        body.push_str(&retro_rom_label_script());
     }
     body.push_str(&frow(
         "メモ",
@@ -3701,6 +5565,9 @@ fn vm_form_fields(def: &VmDef, media: &[vm::MediaFile], mode: VmFormMode) -> Str
                 ("pc", "pc (i440FX、標準)"),
                 ("q35", "q35（GPUパススルー向け）"),
                 ("fmtowns", "fmtowns（FM TOWNS / MAME）"),
+                ("pc98", "pc98（PC-98 / DOSBox-X）"),
+                ("x68000", "x68000（X68000 / MAME）"),
+                ("msx", "msx（MSX2 / MAME）"),
             ],
             dis,
         ),
@@ -4038,6 +5905,7 @@ OSの .img を起動したい場合は上の「ハードディスク」の接続
                 ("std", "std (VGA)"),
                 ("virtio", "virtio-gpu"),
                 ("cirrus", "Cirrus（旧OS向け）"),
+                ("qxl", "QXL（SPICE向け、x86のみ）"),
                 ("none", "なし"),
             ],
             dis,
@@ -4115,6 +5983,69 @@ OSの .img を起動したい場合は上の「ハードディスク」の接続
         ),
         "Web GUIのPINとは別の専用パスワード（4〜8文字）。自動生成した場合は保存後に一度だけ表示されます。",
     ));
+    // Storage pool + SPICE (v0.13.0).
+    {
+        let pools = crate::settings::get().pools;
+        let mut opts: Vec<(&str, &str)> = vec![("default", "既定プール（データパーティション）")];
+        let labels: Vec<String> = pools
+            .iter()
+            .map(|p| format!("{}（{} / {}）", p.name, p.id, p.kind))
+            .collect();
+        for (p, l) in pools.iter().zip(labels.iter()) {
+            opts.push((&p.id, l));
+        }
+        body.push_str(&frow_note(
+            "ストレージプール",
+            &select_html("pool", &def.pool, &opts, dis),
+            "VMの自前ディスクの置き場。変更すると保存時にディスクを移動します（停止中のみ）。プール作成はホスト画面の「ストレージプール」から。",
+        ));
+    }
+    body.push_str("<input type=\"hidden\" name=\"spice_present\" value=\"1\">");
+    body.push_str(&frow_note(
+        "SPICEコンソール",
+        &format!(
+            "<label>{} 有効（Web GUIのSPICE画面から接続）</label>",
+            check_input("spice_enabled", def.spice_enabled, dis)
+        ),
+        "既定はlocalhostのみで、Web GUIの認証済み画面からspice-html5で接続します。QXLビデオ＋ゲストのspice-vdagentでクリップボード共有、音声出力先「なし」時はSPICE音声になります。USBリダイレクトはブラウザ版では使えません（外部SPICEクライアント用にデバイスは用意します）。",
+    ));
+    body.push_str(&frow_note(
+        "外部SPICEを許可",
+        &format!(
+            "<label>{} LANからSPICEクライアント（virt-viewer等）で直接接続できるようにする</label>",
+            check_input("spice_external", def.spice_external, dis)
+        ),
+        &format!(
+            "⚠ LAN内のみ。接続先は <code>ホストIP:{}</code>、専用パスワード必須です。インターネットへポート転送しないでください。",
+            crate::spice::spice_port(def.id)
+        ),
+    ));
+    body.push_str(&frow_note(
+        "SPICEパスワード",
+        &format!(
+            "<input name=\"spice_password\" type=\"password\" maxlength=\"32\" autocomplete=\"new-password\" placeholder=\"{}\"{} style=\"width:220px\">",
+            if def.spice_password.is_empty() {
+                "空欄で自動生成"
+            } else {
+                "空欄で現在のパスワードを維持"
+            },
+            if dis { " disabled" } else { "" }
+        ),
+        "英数字8〜32文字。Web GUIのSPICE画面では自動で使われるため入力不要です（外部クライアント接続時に必要）。",
+    ));
+    if !def.migrated_to.is_empty() {
+        body.push_str(&frow_note(
+            "移行済みマーク",
+            &format!(
+                "<label>{} 解除する（移行先で停止を確認済みの場合のみ）</label>",
+                check_input("clear_migrated", false, dis)
+            ),
+            &format!(
+                "このVMは{}へライブマイグレーション済みです。二重起動防止のため起動できません。",
+                esc(&def.migrated_to)
+            ),
+        ));
+    }
     out.push_str(&setgroup("ビデオ", &body));
 
     // Sound / USB / clock.
@@ -4516,6 +6447,53 @@ OSの .img を起動したい場合は上の「ハードディスク」の接続
         &num_input("boot_delay_secs", def.boot_delay_secs, 0, Some(60), dis),
     ));
     out.push_str(&setgroup("起動オプション", &body));
+    // Secure Boot / TPM (v0.12.0, Windows 11 combination).
+    {
+        let mut body = String::new();
+        body.push_str("<input type=\"hidden\" name=\"secboot_present\" value=\"1\">");
+        body.push_str(&frow_note(
+            "Secure Boot",
+            &format!(
+                "<label><input type=\"checkbox\" name=\"secure_boot\"{}{} \
+onchange=\"if(!confirm('Secure Bootを切り替えるとNVRAMが作り直され、ブートエントリと登録キーは初期化されます（旧NVRAMは nvram.fd.bak に退避）。続けますか？'))this.checked=!this.checked;\"> 有効にする（Microsoftキー登録済み）</label>",
+                if def.secure_boot { " checked" } else { "" },
+                if dis { " disabled" } else { "" }
+            ),
+            "x86_64 + UEFI + q35 が必要です（保存時にファームウェアとマシンタイプを自動で合わせます）。Windows 11と署名済みLinux（shim）がそのまま起動します。切り替え時はNVRAMが作り直されます。",
+        ));
+        body.push_str(&frow_note(
+            "TPM",
+            &format!(
+                "<select name=\"tpm\"{} \
+onfocus=\"this.dataset.prev=this.value\" \
+onchange=\"if(this.value!==this.dataset.prev&&!confirm('TPMの種類を変えると、既存のTPM状態と合わなくなる場合があります（BitLocker等は回復キーが必要になることがあります）。続けますか？'))this.value=this.dataset.prev;\">{}</select>",
+                if dis { " disabled" } else { "" },
+                [
+                    ("none", "なし"),
+                    ("tpm2-tis", "TPM 2.0（TIS、Windows 11向け・推奨）"),
+                    ("tpm2-crb", "TPM 2.0（CRB）"),
+                    ("tpm1.2-tis", "TPM 1.2（TIS、旧ゲスト向け）"),
+                ]
+                .iter()
+                .map(|(value, label)| {
+                    format!(
+                        "<option value=\"{value}\"{}>{label}</option>",
+                        if def.tpm == *value
+                            || (def.tpm.is_empty() && *value == "none")
+                        {
+                            " selected"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+            ),
+            "swtpmでエミュレーションします（x86_64/i386のみ）。TPM状態はVMフォルダに保存され、TPMの同一性そのものです。Windows 11は Secure Boot 有効 + TPM 2.0 の組み合わせです。",
+        ));
+        out.push_str(&setgroup("Secure Boot / TPM", &body));
+    }
 
     // Autostart.
     let mut body = String::new();
@@ -4656,6 +6634,81 @@ if(e)e.addEventListener('input',u);});u();})();</script>"#,
     out
 }
 
+/// Wizard additions for v0.12.0 (retro presets, Secure Boot/TPM,
+/// retro ROM/cartridge) layered over wizard.js without editing
+/// it: listeners run after wizard.js's own preset handler and
+/// before its form-level sync, so the detailed form stays the
+/// single submitted source. The server re-checks everything.
+const WIZARD_EXTRA_JS: &str = r#"<script>
+(function(){
+var form=document.getElementById('wizard-form');
+if(!form)return;
+function el(id){return document.getElementById(id);}
+function adv(name){
+  var box=document.getElementById('wiz-advanced');
+  return box?box.querySelector('[name="'+name+'"]'):null;
+}
+function setVal(id,v){var e=el(id);if(e)e.value=v;}
+function advSet(name,v){var e=adv(name);if(e)e.value=v;}
+function advCheck(name,v){var e=adv(name);if(e)e.checked=!!v;}
+var RETRO={
+  pc98:{ram:16,bus:'ide'},
+  x68000:{ram:16,bus:'scsi'},
+  msx:{ram:16,bus:'scsi'}
+};
+function applyRetro(key){
+  var p=RETRO[key];
+  if(!p)return;
+  setVal('w-arch',key);
+  advSet('arch',key);
+  advSet('guest_os',key);
+  setVal('w-cores','1');
+  setVal('w-ram-num',String(p.ram));
+  setVal('w-ram-range',String(p.ram));
+  setVal('w-disk-bus',p.bus);
+  setVal('w-nic-model','none');
+  var balloon=el('w-balloon');if(balloon)balloon.checked=false;
+  var arch=adv('arch');
+  if(arch)arch.dispatchEvent(new Event('change',{bubbles:true}));
+}
+Array.prototype.slice.call(form.querySelectorAll('input[name="wizard_preset"]'))
+.forEach(function(radio){
+  radio.addEventListener('change',function(){
+    if(RETRO[radio.value]){
+      applyRetro(radio.value);
+    }else if(radio.value!=='fmtowns'){
+      var arch=el('w-arch');
+      if(arch&&(RETRO[arch.value]||arch.value==='fmtowns')){
+        arch.value='x86_64';
+        advSet('arch','x86_64');
+      }
+    }
+  });
+});
+var secure=el('w-secure-boot'),tpm=el('w-tpm');
+function syncSecboot(){
+  if(secure)advCheck('secure_boot',secure.checked);
+  if(tpm)advSet('tpm',tpm.value);
+  if(secure&&secure.checked)setVal('w-machine','q35');
+}
+if(secure)secure.addEventListener('change',syncSecboot);
+if(tpm)tpm.addEventListener('change',syncSecboot);
+var rom=el('w-retro-rom'),cart=el('w-retro-cart');
+if(rom)rom.addEventListener('change',function(){advSet('towns_rom',rom.value);});
+if(cart)cart.addEventListener('change',function(){advSet('retro_cart',cart.value);});
+// A retro VM opened via ?preset= starts below the wizard's
+// 16MiB RAM floor; lift the wizard field (the server clamps
+// back to the machine's real RAM on save).
+var arch0=el('w-arch');
+if(arch0&&RETRO[arch0.value]){
+  var ram=el('w-ram-num');
+  if(ram&&(parseInt(ram.value,10)||0)<16)ram.value='16';
+  var range=el('w-ram-range');
+  if(range&&(parseInt(range.value,10)||0)<16)range.value='16';
+}
+})();
+</script>"#;
+
 fn create_page(req: &Request, csrf: &str) -> String {
     let cfg = vm::config_snapshot();
     let id = vm::next_free_room(&cfg);
@@ -4730,13 +6783,31 @@ fn create_page(req: &Request, csrf: &str) -> String {
             }
         }
     }
+    if let Some(p) = query_get(&req.query, "preset") {
+        if retro::is_retro_arch(&p) || p == "fmtowns" {
+            preset = p.clone();
+            let _ = vm::apply_guest_preset(&mut def, &p);
+            def.arch = p.clone();
+            def.guest_os = p.clone();
+            if let Some(spec) = retro::spec_for_arch(&p) {
+                def.ram_mib = spec.ram_mib;
+                def.cores = 1;
+                def.vcpu = 1;
+                note = format!(
+                    "<div class=\"msg\">{}プリセットで作成します。{}</div>",
+                    esc(spec.label),
+                    esc(spec.rom_hint)
+                );
+            }
+        }
+    }
     if query_get(&req.query, "preset").as_deref() == Some("lowlatency") {
         preset = "tokios".into();
         low_latency = true;
         let _ = vm::apply_guest_preset(&mut def, "tokios");
         vm::apply_low_latency_preset(&mut def);
         note = "<div class=\"msg\">TokiOS向け低遅延プリセットで作成します。GPS用FTDIは作成後に設定のUSBパススルーへ追加してください。</div>".into();
-    } else if media_kind_sel == "none" {
+    } else if media_kind_sel == "none" && !retro::is_retro_arch(&preset) && preset != "fmtowns" {
         let _ = vm::apply_guest_preset(&mut def, &preset);
         def.name = format!("vm{id}");
     }
@@ -4804,11 +6875,14 @@ fn create_page(req: &Request, csrf: &str) -> String {
         ("tokios", "◷", "TokiOS", "UEFI / 2 vCPU / 512MiB / virtio"),
         ("sabaos", "▤", "SabaOS", "UEFI / 2 vCPU / 1GiB / virtio"),
         ("linux", "◆", "Linux", "UEFI / 2 vCPU / 2GiB / virtio"),
-        ("windows", "⊞", "Windows", "UEFI / 2 vCPU / 4GiB / SATA+e1000"),
+        ("windows", "⊞", "Windows", "UEFI / 2 vCPU / 4GiB / SATA+e1000（Win11はSecure Boot+TPMを有効化）"),
         ("freebsd", "●", "FreeBSD", "UEFI / 2 vCPU / 2GiB / virtio"),
         ("legacy", "▦", "レガシーBIOS", "BIOS / 1 vCPU / 512MiB / IDE"),
         ("dos", "⌨", "DOS（レガシー）", "BIOS / 1 vCPU / 64MiB / IDE / NE2000 ISA / SB16"),
         ("fmtowns", "▣", "FM TOWNS", "MAME fmtowns / 4MiB / CD+フロッピー+SCSI HDD / ROM持ち込み"),
+        ("pc98", "▥", "PC-98", "DOSBox-X pc98 / 16MiB / ROM不要（任意で持ち込み）"),
+        ("x68000", "▦", "X68000", "MAME x68kxvi / 4MiB / ROM持ち込み必須"),
+        ("msx", "▧", "MSX", "MAME nms8250 / C-BIOS同梱 / カートリッジ・フロッピー"),
         ("other", "○", "その他", "UEFI / 2 vCPU / 2GiB / virtio"),
     ]
     .iter()
@@ -4904,7 +6978,7 @@ fn create_page(req: &Request, csrf: &str) -> String {
 {f_id}{f_name}\
 <div class=\"frow\"><label>ゲストOSプリセット</label><div><div class=\"preset-grid\">{preset_cards}</div>\
 <p class=\"meta\">選ぶとファームウェア・CPU・メモリ・ディスク/NICバス・ビデオがおすすめ値になります。後のステップで変更できます。</p></div></div>\
-{f_arch}\
+{f_arch}{f_secboot}\
 <div class=\"frow\"><label>低遅延プロファイル</label><div><label><input type=\"checkbox\" id=\"w-lowlatency\" name=\"wizard_lowlatency\"{low_checked}> TokiOS向け低遅延を有効にする（CPUピン留め・バルーン無効・IOThread等）</label></div></div>\
 </section>\
 <section class=\"wiz-step\" data-step=\"1\"><h2>2. OS / メディア</h2>\
@@ -4914,6 +6988,7 @@ fn create_page(req: &Request, csrf: &str) -> String {
 <div class=\"wiz-media-pane\" data-kind=\"img\">{f_img}{f_img_mode}\
 <p class=\"meta\">SabaOS / TokiOS の .img はここで起動ディスクにします。既定はコピーしてVM専用化し、元のファイルは保持されます。</p></div>\
 <div class=\"wiz-media-pane\" data-kind=\"template\">{f_template}<p class=\"meta\">テンプレートをクローンして作成します。ディスク容量はステップ3で拡大できます。</p></div>\
+{f_retro}\
 <p class=\"meta\">メディアがまだ無い場合は <a href=\"/media\" target=\"_blank\" rel=\"noopener\">イメージ（アップロード）</a> を別タブで開いてアップロードし、このページを再読み込みしてください。</p>\
 </section>\
 <section class=\"wiz-step\" data-step=\"2\"><h2>3. ディスク</h2>{f_disk_size}{f_disk_bus}{f_disk_cache}\
@@ -4937,7 +7012,7 @@ fn create_page(req: &Request, csrf: &str) -> String {
 <noscript><style>.wiz-step{{display:block!important}}.wiz-nav #wiz-next{{display:none}}#wiz-finish{{display:inline-block!important}}</style>\
 <p class=\"meta\">JavaScript無効時は全ステップを表示します。最後の「完了（作成）」で作成できます。</p></noscript>\
 </form></div>\
-<script>{wizard_js}</script>",
+<script>{wizard_js}</script>{wizard_extra_js}",
         flash = flash_html(req),
         csrf = csrf_input(csrf),
         id = id,
@@ -5209,6 +7284,37 @@ fn create_page(req: &Request, csrf: &str) -> String {
             ),
             "ホスト→ゲスト転送。例 tcp:8080:80, tcp:2222:22。ボタンでクイック追加できます。",
         ),
+        f_secboot = frow_note(
+            "Secure Boot / TPM",
+            "<span class=\"inline-fields\">\
+<label><input type=\"checkbox\" id=\"w-secure-boot\"> Secure Bootを有効にする</label>\
+<select id=\"w-tpm\"><option value=\"none\">TPMなし</option>\
+<option value=\"tpm2-tis\">TPM 2.0（TIS）</option>\
+<option value=\"tpm2-crb\">TPM 2.0（CRB）</option>\
+<option value=\"tpm1.2-tis\">TPM 1.2（TIS）</option></select></span>",
+            "Windows 11は Secure Boot 有効 + TPM 2.0 が必要です（x86_64のみ。保存時にUEFI+q35へ自動で合わせます）。詳細は確認ステップの詳細設定でも変更できます。",
+        ),
+        f_retro = {
+            let rom_opts = media_options(
+                &media.iter().filter(|m| m.kind == "rom").collect::<Vec<_>>(),
+                &def.towns_rom,
+            );
+            let cart_opts = media_options(&media.iter().filter(|m| m.kind == "cart" || m.name.to_lowercase().ends_with(".bin")).collect::<Vec<_>>(), &def.retro_cart);
+            format!(
+                "{}{}",
+                frow_note(
+                    "<span class=\"retro-rom-label\">レトロROM</span>",
+                    &format!("<select id=\"w-retro-rom\" style=\"max-width:480px\">{rom_opts}</select>"),
+                    "<span class=\"retro-rom-note\">FM TOWNS/X68000はROM持ち込み必須、PC-98は任意、MSXは同梱C-BIOSで起動できます（実機BIOSも持ち込み可）。ROM zipは「イメージ」へアップロードしてください。</span>",
+                ),
+                frow_note(
+                    "カートリッジ（MSX）",
+                    &format!("<select id=\"w-retro-cart\" style=\"max-width:480px\">{cart_opts}</select>"),
+                    "MSXのカートリッジイメージ（.rom/.mx1等）。他のレトロ機では使いません。",
+                )
+            )
+        },
+        wizard_extra_js = WIZARD_EXTRA_JS,
         advanced = vm_form_fields(&def, &media, VmFormMode::Create),
         wizard_js = include_str!("wizard.js"),
     );
@@ -5233,7 +7339,7 @@ fn vm_page(id: u32, req: &Request, csrf: &str) -> Option<String> {
     inner.push_str(&format!(
         "<h1>{}</h1><p class=\"sub\">ID {} / {}</p>\
 <div class=\"tabs\"><a class=\"active\" href=\"#summary\">概要</a>\
-<a href=\"#console\">コンソール</a><a href=\"#snapshots\">スナップショット</a>\
+<a href=\"#console\">コンソール</a><a href=\"#firewall\">ファイアウォール</a><a href=\"#secboot\">Secure Boot/TPM</a><a href=\"#snapshots\">スナップショット</a>\
 <a href=\"#settings\">設定</a></div>",
         esc(&def.name),
         def.id,
@@ -5284,7 +7390,7 @@ fn vm_page(id: u32, req: &Request, csrf: &str) -> Option<String> {
         status_dot(status.running),
         esc(&qmp_status),
 format!("{}（{}）", esc(&vm::arch_label(&def.arch)),
-            match def.arch.as_str() { "x86_64" | "i386" => "KVM可", "fmtowns" => "MAME fmtowns", _ => "TCGエミュレーション" }),
+            match def.arch.as_str() { "x86_64" | "i386" => "KVM可", "fmtowns" => "MAME fmtowns", "pc98" => "DOSBox-X pc98", "x68000" => "MAME x68000", "msx" => "MAME MSX2", _ => "TCGエミュレーション" }),
         esc(&guest_os_label(&def.guest_os)),
         def.vcpu,
         def.sockets,
@@ -5405,6 +7511,8 @@ format!("{}（{}）", esc(&vm::arch_label(&def.arch)),
         },
     ));
     inner.push_str(&vm_ops_card(id, def, status.running, csrf));
+    inner.push_str(&vm_firewall_card(id, def, csrf));
+    inner.push_str(&vm_secboot_card(id, def, status.running, csrf));
     // Floppy media change (works while running).
     if !def.floppies.is_empty() {
         let images = vm::list_floppy();
@@ -5513,6 +7621,28 @@ format!("{}（{}）", esc(&vm::arch_label(&def.arch)),
             "<div class=\"card\" id=\"console\"><h2>コンソール</h2>\\
 <p class=\"meta\">仮想マシンは停止中です。パワーオンするとリアルタイムコンソールが表示されます。</p></div>",
         );
+    }
+    // SPICE console entry (v0.13.0).
+    if def.spice_enabled {
+        inner.push_str(&format!(
+            "<div class=\"card\" id=\"spice\"><h2>SPICEコンソール</h2>\\
+<p class=\"meta\">spice-html5で接続します（クリップボード共有・解像度同期はゲストのspice-vdagent、音声再生対応。USBリダイレクト/マイクはブラウザ版では使えません）。{}</p>\\
+<p><a class=\"btn primary\" href=\"/vm/spice?id={id}\" target=\"_blank\" rel=\"noopener\">SPICE画面を開く</a></p></div>",
+            if def.spice_external {
+                format!(
+                    "外部SPICE有効: LANのSPICEクライアントからポート{}へ専用パスワードで接続できます（平文セッションのため管理LAN内のみ）。",
+                    crate::spice::spice_port(id)
+                )
+            } else {
+                "外部公開は無効です（localhostのみ、Web GUI経由）。".to_string()
+            }
+        ));
+    }
+    if !def.migrated_to.is_empty() {
+        inner.push_str(&format!(
+            "<div class=\"card\"><h2>ライブマイグレーション済み</h2><p class=\"meta\">このVMはピア「{}」へ移行済みのため、このホストでは起動できません。戻す場合はピア側から移行するか、設定画面で移行済みマークを解除してください（両ホストで同時起動するとディスクが壊れます）。</p></div>",
+            esc(&def.migrated_to)
+        ));
     }
     // Snapshots.
     let snapshots = vm::list_snapshots(id).unwrap_or_default();
@@ -5706,6 +7836,9 @@ fn media_page(req: &Request, csrf: &str) -> String {
         let kind_label = match m.kind {
             "iso" => "ISO（CD/DVD）",
             "kernel" => "カーネル/initrd（直接起動用）",
+            "rom" => "レトロROM（zip）",
+            "cart" => "カートリッジ（MSX）",
+            "floppy" => "フロッピーイメージ",
             _ => "ディスクイメージ",
         };
         let users = vm::media_users(&m.name);
@@ -5787,7 +7920,7 @@ fn media_page(req: &Request, csrf: &str) -> String {
     let inner = format!(
         "{}<h1>イメージ</h1>\
 <div class=\"card\"><h2>アップロード</h2>\
-<p class=\"meta\">.iso/.cue/.chd（CD/DVD用、FM TOWNS CD含む）と .img / .qcow2 / .vmdk / .raw / .hd / .hdi（ハードディスク用）、FM TOWNSシステムROMの .zip（fmtowns.zip等。ROMは著作権物のため同梱せず持ち込み）、カーネル直接起動用ファイル（拡張子なしELF / .elf / .fs / .gz等）に対応します。\
+<p class=\"meta\">.iso/.cue/.chd（CD/DVD用、FM TOWNS CD含む）と .img / .qcow2 / .vmdk / .raw / .hd / .hdi（ハードディスク用）、レトロ機システムROMの .zip（fmtowns.zip等。ROMは著作権物のため同梱せず持ち込み。PC-98は任意、MSXはC-BIOS同梱）、MSXカートリッジ .rom/.mx1、カーネル直接起動用ファイル（拡張子なしELF / .elf / .fs / .gz等）に対応します。\
 数GB級のイメージもストリーミングで受け取るためメモリは圧迫しません（上限は空き容量から自動計算。ライブモードではRAM容量まで）。\
 アップロードしたディスクイメージは「VMを作成」で起動ディスクにしたり、VM設定のハードディスク／CD/DVDへ接続したり、テンプレート化したりできます。</p>\
 <form method=\"post\" action=\"/media/upload\" enctype=\"multipart/form-data\">{}\
@@ -5799,7 +7932,7 @@ fn media_page(req: &Request, csrf: &str) -> String {
         csrf_input(csrf),
         frow(
             "イメージファイル",
-            "<input type=\"file\" name=\"file\" accept=\".iso,.cue,.chd,.bin,.img,.qcow2,.vmdk,.raw,.hd,.hdi,.zip,.elf,.fs,.gz\" required>"
+            "<input type=\"file\" name=\"file\" accept=\".iso,.cue,.chd,.bin,.img,.qcow2,.vmdk,.raw,.hd,.hdi,.zip,.rom,.mx1,.mx2,.elf,.fs,.gz\" required>"
         ),
     );
     let inner = format!("{inner}{}{floppy_card}", virtio_card(csrf));
@@ -6131,6 +8264,10 @@ fn host_page(req: &Request, csrf: &str) -> String {
             .map(|v| format!("{v:.1}%"))
             .unwrap_or_else(|| "-".into()),
     ));
+    inner.push_str(&setup_card(csrf, true));
+    inner.push_str(&kvm_card());
+    inner.push_str(&diag_card(csrf));
+    inner.push_str(&notify_card(csrf));
     // Host / network settings.
     inner.push_str(&format!(
         "<div class=\"card\" id=\"network\"><h2>ホスト設定</h2>\
@@ -6428,7 +8565,7 @@ fn api_status() -> String {
         .iter()
         .map(|s| {
             format!(
-                "{{\"id\":{},\"name\":{},\"running\":{},\"pid\":{},\"accel\":{},\"vcpu\":{},\"ram_mib\":{},\"disk_gib\":{},\"vnc_port\":{},\"vnc_external\":{},\"vnc_bind\":{},\"vnc_addr\":{},\"autostart\":{},\"arch\":{},\"guest_os\":{},\"cpu_model\":{},\"sockets\":{},\"cores\":{},\"threads\":{},\"disks\":{},\"disk_sources\":{},\"nics\":{},\"balloon\":{},\"autostart_order\":{},\"serials\":{},\"floppies\":{},\"audio_backend\":{},\"usb_passthrough\":{},\"low_latency\":{},\"cpu_pin\":{},\"sched\":{},\"pinned_cores\":{},\"firmware\":{},\"nic_model\":{},\"disk_bus\":{},\"machine\":{},\"nested_virt\":{},\"hv_enlighten\":{},\"nic_mode\":{},\"nic_bridge\":{},\"nic_vlan\":{},\"pci_passthrough\":{},\"serial_ptys\":{},\"transitional\":{},\"watchdog\":{},\"watchdog_restarts\":{},\"watchdog_given_up\":{},\"watchdog_next_retry\":{},\"wol\":{},\"cd_media\":{},\"kernel\":{},\"initrd\":{},\"kernel_append\":{},\"icount\":{},\"parallel\":{},\"sound\":{},\"towns_rom\":{}}}",
+                "{{\"id\":{},\"name\":{},\"running\":{},\"pid\":{},\"accel\":{},\"vcpu\":{},\"ram_mib\":{},\"disk_gib\":{},\"vnc_port\":{},\"vnc_external\":{},\"vnc_bind\":{},\"vnc_addr\":{},\"autostart\":{},\"arch\":{},\"guest_os\":{},\"cpu_model\":{},\"sockets\":{},\"cores\":{},\"threads\":{},\"disks\":{},\"disk_sources\":{},\"nics\":{},\"balloon\":{},\"autostart_order\":{},\"serials\":{},\"floppies\":{},\"audio_backend\":{},\"usb_passthrough\":{},\"low_latency\":{},\"cpu_pin\":{},\"sched\":{},\"pinned_cores\":{},\"firmware\":{},\"nic_model\":{},\"disk_bus\":{},\"machine\":{},\"nested_virt\":{},\"hv_enlighten\":{},\"nic_mode\":{},\"nic_bridge\":{},\"nic_vlan\":{},\"pci_passthrough\":{},\"serial_ptys\":{},\"transitional\":{},\"watchdog\":{},\"watchdog_restarts\":{},\"watchdog_given_up\":{},\"watchdog_next_retry\":{},\"wol\":{},\"cd_media\":{},\"kernel\":{},\"initrd\":{},\"kernel_append\":{},\"icount\":{},\"parallel\":{},\"sound\":{},\"towns_rom\":{},\"secure_boot\":{},\"tpm\":{},\"retro_cart\":{},\"fw_rules\":{},\"pool\":{},\"spice_enabled\":{},\"spice_external\":{},\"migrated_to\":{}}}",
                 s.def.id,
                 crate::json::quoted(&s.def.name),
                 s.running,
@@ -6518,6 +8655,14 @@ fn api_status() -> String {
                 crate::json::quoted(&s.def.parallel),
                 crate::json::quoted(&s.def.sound),
                 crate::json::quoted(&s.def.towns_rom),
+                s.def.secure_boot,
+                crate::json::quoted(&s.def.tpm),
+                crate::json::quoted(&s.def.retro_cart),
+                s.def.fw_rules.len(),
+                crate::json::quoted(&s.def.pool),
+                s.def.spice_enabled,
+                s.def.spice_external,
+                crate::json::quoted(&s.def.migrated_to),
             )
         })
         .collect::<Vec<_>>()
@@ -6614,7 +8759,7 @@ fn api_status() -> String {
         .map(|(d, _)| crate::json::quoted(&d))
         .unwrap_or_else(|| "null".into());
     format!(
-        "{{\"name\":{},\"version\":{},\"slot\":{},\"accel\":{},\"ip\":{},\"host\":{{\"cpu_count\":{},\"load1\":{:.2},\"mem_total_mib\":{},\"mem_available_mib\":{},\"data_free_bytes\":{},\"data_total_bytes\":{},\"serial_devices\":{},\"usb_devices\":{},\"audio_devices\":{}}},\"virt\":{{\"vmx\":{},\"svm\":{},\"ept\":{},\"npt\":{},\"nested\":{},\"iommu_groups\":{},\"vfio\":{},\"summary\":{}}},\"persistent\":{},\"live\":{},\"config_degraded\":{},\"maintenance\":{},\"nic_roles\":[{}],\"management_ips\":[{}],\"firewall_ok\":{},\"firewall_rules\":{},\"bridges\":[{}],\"pending_bridge\":{},\"pci_devices\":[{}],\"vms\":[{}],\"templates\":[{}]}}",
+        "{{\"name\":{},\"version\":{},\"slot\":{},\"accel\":{},\"ip\":{},\"hostname\":{},\"host\":{{\"cpu_count\":{},\"cpu_model\":{},\"load1\":{:.2},\"mem_total_mib\":{},\"mem_available_mib\":{},\"data_free_bytes\":{},\"data_total_bytes\":{},\"serial_devices\":{},\"usb_devices\":{},\"audio_devices\":{}}},\"virt\":{{\"vmx\":{},\"svm\":{},\"ept\":{},\"npt\":{},\"nested\":{},\"iommu_groups\":{},\"vfio\":{},\"summary\":{}}},\"persistent\":{},\"live\":{},\"config_degraded\":{},\"maintenance\":{},\"nic_roles\":[{}],\"management_ips\":[{}],\"firewall_ok\":{},\"firewall_rules\":{},\"bridges\":[{}],\"pending_bridge\":{},\"pci_devices\":[{}],\"vms\":[{}],\"templates\":[{}]}}",
         crate::json::quoted(crate::brand::NAME),
         crate::json::quoted(state::VERSION),
         crate::json::quoted(&update.booted_slot),
@@ -6622,7 +8767,9 @@ fn api_status() -> String {
         crate::json::quoted(
             &state::shared().ip.lock().unwrap().clone().unwrap_or_default()
         ),
+        crate::json::quoted(&crate::settings::get().hostname),
         host.cpu_count,
+        crate::json::quoted(&host.cpu_model),
         host.load1,
         host.mem_total_mib,
         host.mem_available_mib,
@@ -7202,6 +9349,7 @@ fn backup_page(req: &Request, csrf: &str) -> String {
             "保持数を超えた古いバックアップは作成成功後に自動削除されます（VMごと）。",
         ),
     );
+    let inner = format!("{}{}", inner, ext_backup_card(csrf));
     page_at("バックアップ", "backup", &inner)
 }
 
@@ -7552,6 +9700,564 @@ fn vm_ops_card(id: u32, def: &VmDef, running: bool, csrf: &str) -> String {
 /// Bearer-token API: read scope = GET status/metrics/screen;
 /// rw scope adds POST /api/vm/action. No session, no CSRF (the
 /// token itself is the credential; browsers never send it).
+
+// ------------------------------------------------ v0.13.0 pages ----
+
+fn pools_page(req: &Request, csrf: &str) -> String {
+    let data = vm::data_dir();
+    let settings = crate::settings::get();
+    let mut body = String::new();
+    body.push_str(&flash_html(req));
+    body.push_str("<h2>ストレージプール</h2><p class=\"meta\">追加ディスクをVMディスク置き場にします（btrfs）。既定プールはデータパーティションで、従来どおりです。ミラーは2台以上でraid1（1台故障でも継続）、単体プールは後からディスク追加で容量を増やせます。初期化すると対象ディスクの内容は消えます。</p>");
+    let mut rows = String::new();
+    let def_status = crate::pool::pool_status(&data, None);
+    rows.push_str(&format!(
+        "<tr><td>{}</td><td>default</td><td>single</td><td>データパーティション</td><td>{}</td><td>{} / {}</td><td>{}</td></tr>",
+        esc(&def_status.name),
+        if def_status.mounted { "使用中" } else { "未マウント" },
+        vm::fmt_bytes(def_status.total_bytes.saturating_sub(def_status.free_bytes)),
+        vm::fmt_bytes(def_status.total_bytes),
+        esc(&def_status.health)
+    ));
+    for pool in &settings.pools {
+        let st = crate::pool::pool_status(&data, Some(pool));
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} / {}</td><td>{}</td></tr>",
+            esc(&st.name),
+            esc(&st.id),
+            esc(&st.kind),
+            esc(&st.members.join(", ")),
+            if st.mounted { "マウント中" } else { "未マウント" },
+            vm::fmt_bytes(st.total_bytes.saturating_sub(st.free_bytes)),
+            vm::fmt_bytes(st.total_bytes),
+            esc(&st.health)
+        ));
+    }
+    body.push_str(&format!(
+        "<div class=\"card\"><table class=\"grid\"><tr><th>名前</th><th>ID</th><th>種別</th><th>メンバー</th><th>状態</th><th>使用量</th><th>健全性</th></tr>{rows}</table></div>"
+    ));
+    // Candidate disks + create form.
+    let mut disk_rows = String::new();
+    let mut disk_checks = String::new();
+    for d in crate::pool::candidate_disks() {
+        disk_rows.push_str(&format!(
+            "<tr><td>/dev/{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&d.name),
+            esc(&d.model),
+            esc(&d.serial),
+            d.size_label(),
+            match &d.blocked {
+                Some(r) => esc(r),
+                None => "初期化可能".to_string(),
+            }
+        ));
+        if d.eligible() {
+            disk_checks.push_str(&format!(
+                "<label><input type=\"checkbox\" name=\"member_{}\"> /dev/{}（{}）</label> ",
+                esc(&d.name),
+                esc(&d.name),
+                d.size_label()
+            ));
+        }
+    }
+    if disk_checks.is_empty() {
+        disk_checks = "初期化可能なディスクがありません（起動ディスク・マウント中・使用中は対象外です）".into();
+    }
+    body.push_str(&format!(
+        "<div class=\"card\"><h3>ディスク一覧</h3><table class=\"grid\"><tr><th>デバイス</th><th>モデル</th><th>シリアル</th><th>容量</th><th>状態</th></tr>{disk_rows}</table></div>"
+    ));
+    body.push_str(&format!(
+        "<div class=\"card\"><h3>プール作成（初期化）</h3>\
+         <p class=\"meta\">⚠ 選んだディスクは初期化され、内容は消えます。対象をシリアルまで確認し、確認欄に <code>FORMAT &lt;プールID&gt;</code> と入力してください。</p>\
+         <form method=\"post\" action=\"/pools/create\">{}\
+         <p>プールID <input name=\"pool_id\" required pattern=\"[a-z0-9][a-z0-9-]*\" maxlength=\"24\" placeholder=\"pool1\"> \
+         名前 <input name=\"pool_name\" required maxlength=\"64\" placeholder=\"高速SSD\"> \
+         種別 <select name=\"pool_kind\"><option value=\"single\">単体（容量追加可）</option><option value=\"mirror\">ミラー（raid1、2台以上）</option></select></p>\
+         <p>{disk_checks}</p>\
+         <p>確認 <input name=\"confirm\" required placeholder=\"FORMAT pool1\" style=\"width:220px\"> \
+         <button type=\"submit\">初期化してプール作成</button></p></form></div>",
+        csrf_input(csrf)
+    ));
+    // Add device forms per pool.
+    for pool in &settings.pools {
+        body.push_str(&format!(
+            "<div class=\"card\"><h3>プール {} へディスク追加</h3>\
+             <p class=\"meta\">追加ディスクは初期化されます。{}確認欄に <code>FORMAT {}</code> と入力してください。</p>\
+             <form method=\"post\" action=\"/pools/add\">{}\
+             <input type=\"hidden\" name=\"pool_id\" value=\"{}\">\
+             <p>{disk_checks}</p>\
+             <p>確認 <input name=\"confirm\" required placeholder=\"FORMAT {}\" style=\"width:220px\"> \
+             <button type=\"submit\">追加する</button></p></form></div>",
+            esc(&pool.name),
+            if pool.kind == "mirror" {
+                "ミラーのため追加後にraid1へ再配置（balance）が始まります。"
+            } else {
+                "単体プールの容量が増えます（既存データの再配置はしません）。"
+            },
+            esc(&pool.id),
+            csrf_input(csrf),
+            esc(&pool.id),
+            esc(&pool.id)
+        ));
+    }
+    body.push_str("<p class=\"meta\">VMの配置プールはVM設定の「ストレージプール」で選びます。バックアップはプール上のディスクも含めて取得され、復元先VMのプール配置に従います。プール定義は宣言的設定（pools=）に保存されますが、ディスク自体は別ホストへ設定だけ移しても付いてきません。</p>");
+    page_at("ストレージプール", "pools", &body)
+}
+
+fn peers_page(req: &Request, csrf: &str) -> String {
+    let settings = crate::settings::get();
+    let mut body = String::new();
+    body.push_str(&flash_html(req));
+    body.push_str("<h2>ピアホスト／移行</h2><p class=\"meta\">別のYadoOSホストを登録すると、稼働中VMのライブマイグレーション（ディスク転送込み、共有ストレージ不要）と定期レプリケーション（停止状態の複製を相手に保持）ができます。相手ホストで発行したrw APIトークンが必要です。通信はHTTPS（自己署名証明書は初回接続時にフィンガープリントを固定します）。移行ストリーム自体は平文のため、管理LAN内でのみ使ってください。</p>");
+    if let Some(job) = crate::migrate::job_status() {
+        body.push_str(&format!(
+            "<div class=\"card\"><h3>移行ジョブ</h3><p>VM {} → {} : {}（{}%）</p><p class=\"meta\">{}</p>{}</div>",
+            job.vm_id,
+            esc(&job.peer_id),
+            esc(&job.phase),
+            job.percent,
+            esc(&job.message),
+            if job.is_active() {
+                format!(
+                    "<form method=\"post\" action=\"/migrate/cancel\">{}<button type=\"submit\">移行を中止</button></form><script>setTimeout(function(){{location.reload()}},3000)</script>",
+                    csrf_input(csrf)
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
+    let mut rows = String::new();
+    for peer in &settings.peers {
+        let fp = crate::migrate::peer_cert_fingerprint(&peer.id)
+            .unwrap_or_else(|| "（未接続）".into());
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+             <td><form method=\"post\" action=\"/peers/check\" style=\"display:inline\">{}<input type=\"hidden\" name=\"peer_id\" value=\"{}\"><button type=\"submit\">接続確認</button></form> \
+             <form method=\"post\" action=\"/peers/delete\" style=\"display:inline\">{}<input type=\"hidden\" name=\"peer_id\" value=\"{}\"><button type=\"submit\">削除</button></form></td></tr>",
+            esc(&peer.name),
+            esc(&peer.id),
+            esc(&peer.address),
+            if peer.token.is_empty() { "未入力" } else { "登録済み" },
+            esc(&fp),
+            csrf_input(csrf),
+            esc(&peer.id),
+            csrf_input(csrf),
+            esc(&peer.id)
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"6\">ピアが登録されていません</td></tr>".into();
+    }
+    body.push_str(&format!(
+        "<div class=\"card\"><table class=\"grid\"><tr><th>名前</th><th>ID</th><th>アドレス</th><th>トークン</th><th>証明書フィンガープリント</th><th>操作</th></tr>{rows}</table></div>"
+    ));
+    body.push_str(&format!(
+        "<div class=\"card\"><h3>ピア登録</h3><form method=\"post\" action=\"/peers/add\">{}\
+         <p>ID <input name=\"peer_id\" required pattern=\"[a-z0-9][a-z0-9-]*\" maxlength=\"24\" placeholder=\"r320\"> \
+         名前 <input name=\"peer_name\" required maxlength=\"64\" placeholder=\"R320\"> \
+         アドレス <input name=\"peer_address\" required placeholder=\"192.168.1.10:8443\" style=\"width:200px\"></p>\
+         <p>相手のrw APIトークン <input name=\"peer_token\" type=\"password\" required style=\"width:420px\" autocomplete=\"off\"></p>\
+         <p><button type=\"submit\">登録</button></p></form>\
+         <p class=\"meta\">トークンはこのホストの設定に保存され、設定エクスポートからは除去されます。</p></div>",
+        csrf_input(csrf)
+    ));
+    // Migration / replication actions per VM.
+    let vms = vm::statuses();
+    let mut vm_rows = String::new();
+    for st in &vms {
+        let mut peer_opts = String::new();
+        for peer in &settings.peers {
+            peer_opts.push_str(&format!(
+                "<option value=\"{}\">{}</option>",
+                esc(&peer.id),
+                esc(&peer.name)
+            ));
+        }
+        vm_rows.push_str(&format!(
+            "<tr><td>{} {}</td><td>{}</td><td>{}</td>\
+             <td><form method=\"post\" action=\"/migrate/start\" style=\"display:inline\">{}<input type=\"hidden\" name=\"id\" value=\"{}\"><select name=\"peer_id\">{peer_opts}</select> <button type=\"submit\"{}>ライブ移行</button></form> \
+             <form method=\"post\" action=\"/replica/now\" style=\"display:inline\">{}<input type=\"hidden\" name=\"id\" value=\"{}\"><select name=\"peer_id\">{peer_opts}</select> <button type=\"submit\"{}>今すぐ複製</button></form></td></tr>",
+            st.def.id,
+            esc(&st.def.name),
+            esc(&st.def.arch),
+            if st.running { "稼働中" } else { "停止中" },
+            csrf_input(csrf),
+            st.def.id,
+            if st.running && !settings.peers.is_empty() { "" } else { " disabled" },
+            csrf_input(csrf),
+            st.def.id,
+            if settings.peers.is_empty() { " disabled" } else { "" }
+        ));
+    }
+    body.push_str(&format!(
+        "<div class=\"card\"><h3>VM移行／複製</h3><table class=\"grid\"><tr><th>VM</th><th>アーキ</th><th>状態</th><th>操作</th></tr>{vm_rows}</table>\
+         <p class=\"meta\">ライブ移行はx86_64/i386の稼働中VMのみ（PCI/USBパススルー・TPM・レトロ機は不可、理由は開始時に表示）。成功すると元VMは移行済みマーク付きで停止し、二重起動を防ぎます。複製はバックアップを相手へ送って停止状態で復元します。障害時は相手側で手動起動してください（元VMが本当に止まっている確認が必要です）。</p></div>"
+    ));
+    // Replica schedules.
+    let mut rep_rows = String::new();
+    for r in &settings.replicas {
+        rep_rows.push_str(&format!(
+            "<tr><td>VM {}</td><td>{}</td><td>{}時間ごと</td><td>{}</td><td>{}</td>\
+             <td><form method=\"post\" action=\"/replica/delete\" style=\"display:inline\">{}<input type=\"hidden\" name=\"id\" value=\"{}\"><input type=\"hidden\" name=\"peer_id\" value=\"{}\"><button type=\"submit\">削除</button></form></td></tr>",
+            r.vm_id,
+            esc(&r.peer_id),
+            r.interval_hours,
+            if r.last_ok > 0 {
+                format!("最終成功 {}", fmt_unix_jst(r.last_ok))
+            } else {
+                "未実行".into()
+            },
+            esc(&r.last_error),
+            csrf_input(csrf),
+            r.vm_id,
+            esc(&r.peer_id)
+        ));
+    }
+    body.push_str(&format!(
+        "<div class=\"card\"><h3>定期レプリケーション</h3><table class=\"grid\"><tr><th>VM</th><th>ピア</th><th>間隔</th><th>状態</th><th>エラー</th><th>操作</th></tr>{rep_rows}</table>\
+         <form method=\"post\" action=\"/replica/add\">{}\
+         <p>VM ID <input name=\"id\" type=\"number\" min=\"100\" max=\"999\" required style=\"width:90px\"> \
+         ピアID <input name=\"peer_id\" required style=\"width:140px\"> \
+         間隔（時間） <input name=\"interval_hours\" type=\"number\" min=\"1\" max=\"8760\" value=\"24\" required style=\"width:90px\"> \
+         <button type=\"submit\">定期複製を追加</button></p></form></div>",
+        csrf_input(csrf)
+    ));
+    page_at("ピアホスト／移行", "peers", &body)
+}
+
+fn spice_page(id: u32, csrf: &str) -> Option<String> {
+    let def = vm::get_vm(id)?;
+    let body = format!(
+        "<h2>SPICEコンソール: VM {} {}</h2>\
+         <p class=\"meta\">spice-html5（LGPLv3+、同梱）で接続します。クリップボード共有・解像度同期にはゲスト側spice-vdagentが必要です。音声はSPICE再生（Opus）、USBリダイレクトとマイクはブラウザ版では使えません（外部SPICEクライアント用）。</p>\
+         <div id=\"message-div\" class=\"meta\"></div><div id=\"spice-screen\"></div><div id=\"debug-div\" style=\"display:none\"></div>\
+         <link rel=\"stylesheet\" type=\"text/css\" href=\"/spice-html5/spice.css\">\
+         <script type=\"module\">import * as SpiceHtml5 from '/spice-html5/src/main.js';\
+         var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';\
+         var uri = scheme + location.host + '/api/vm/{id}/spice.ws?csrf={csrf}';\
+         var sc = new SpiceHtml5.SpiceMainConn({{uri: uri, screen_id: 'spice-screen', dump_id: 'debug-div', message_id: 'message-div', password: {pw}, onerror: function(e){{ document.getElementById('message-div').textContent = '接続エラー: ' + (e && e.message ? e.message : e); }}}});\
+         </script>",
+        def.id,
+        esc(&def.name),
+        pw = crate::json::quoted(&def.spice_password)
+    );
+    Some(page_at("SPICEコンソール", "vms", &body))
+}
+
+fn handle_spice_ws(stream: Box<dyn ReadWrite>, req: &Request, web: &WebState, csrf: &str) {
+    let mut stream = stream;
+    let mut cur = ACTIVE_WS.load(Ordering::Relaxed);
+    loop {
+        if cur >= MAX_WS {
+            respond_html(&mut *stream, "503 Service Unavailable", "コンソール接続が上限に達しています");
+            return;
+        }
+        match ACTIVE_WS.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    let _ws_guard = WsGuard;
+    stream.set_write_timeout_ms(10_000);
+    let id: u32 = req
+        .path
+        .trim_start_matches("/api/vm/")
+        .trim_end_matches("/spice.ws")
+        .parse()
+        .unwrap_or(0);
+    let (_, role) = current_user();
+    if role == crate::accounts::Role::Viewer {
+        // SPICE has no read-only mode; viewers keep VNC console.
+        respond_html(&mut *stream, "403 Forbidden", "SPICEコンソールは閲覧のみロールでは使えません（VNCコンソールを使ってください）");
+        return;
+    }
+    let upgrade = req
+        .headers
+        .get("upgrade")
+        .map(|v| v.to_ascii_lowercase().contains("websocket"))
+        .unwrap_or(false);
+    let key = req.headers.get("sec-websocket-key").cloned();
+    let csrf_ok = query_get(&req.query, "csrf").as_deref() == Some(csrf);
+    if !upgrade || key.is_none() || !csrf_ok {
+        respond_html(&mut *stream, "403 Forbidden", "WebSocket接続が拒否されました");
+        return;
+    }
+    let Some(def) = vm::get_vm(id) else {
+        respond_html(&mut *stream, "404 Not Found", "その仮想マシンはありません");
+        return;
+    };
+    if !def.spice_enabled {
+        respond_html(&mut *stream, "503 Service Unavailable", "このVMはSPICEが無効です。設定でSPICEを有効にしてください");
+        return;
+    }
+    if !vm::is_running(id) {
+        respond_html(&mut *stream, "503 Service Unavailable", "仮想マシンは停止中です");
+        return;
+    }
+    let port = if def.spice_external {
+        crate::spice::spice_port(id)
+    } else {
+        crate::spice::spice_internal_port(id)
+    };
+    let mut guest = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(e) => {
+            respond_html(&mut *stream, "503 Service Unavailable", &format!("SPICEへ接続できません: {e}"));
+            return;
+        }
+    };
+    let _ = guest.set_nodelay(true);
+    let accept = crate::rfb::websocket_accept(&key.unwrap());
+    // spice-html5 requires the 'binary' subprotocol echo.
+    let head = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+    );
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    state::log_line(format!("[web] SPICE console connected: VM {id}"));
+    let browser = std::sync::Arc::new(Mutex::new(stream));
+    browser.lock().unwrap().set_read_timeout_ms(10);
+    let alive = std::sync::Arc::new(AtomicBool::new(true));
+    spawn_guest_pump(guest.try_clone().unwrap(), browser.clone(), alive.clone());
+    let mut parser = WsParser::new();
+    let mut chunk = [0u8; 16384];
+    let mut last_session_check = Instant::now();
+    'pump: loop {
+        if last_session_check.elapsed() > Duration::from_secs(30) {
+            last_session_check = Instant::now();
+            match session_of(req, web) {
+                Some((_, current_csrf, _, _)) if current_csrf == csrf => {}
+                _ => break 'pump,
+            }
+        }
+        let n = {
+            let mut guard = browser.lock().unwrap();
+            match guard.read(&mut chunk) {
+                Ok(n) => n,
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    0
+                }
+                Err(_) => break 'pump,
+            }
+        };
+        if n == 0 {
+            if !alive.load(Ordering::Relaxed) {
+                break 'pump;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        parser.feed(&chunk[..n]);
+        while let Some((opcode, payload)) = parser.next_frame() {
+            match opcode {
+                8 => break 'pump,
+                9 => {
+                    let frame = ws_frame(10, &payload);
+                    let _ = browser.lock().unwrap().write_all(&frame);
+                }
+                1 | 2 | 0 => {
+                    if guest.write_all(&payload).is_err() {
+                        break 'pump;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    alive.store(false, Ordering::Relaxed);
+    let _ = guest.shutdown(std::net::Shutdown::Both);
+}
+
+fn serve_spice_html5(stream: &mut dyn ReadWrite, path: &str) {
+    let rel = path.trim_start_matches("/spice-html5/");
+    if rel.is_empty()
+        || rel.contains("..")
+        || !rel
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+    {
+        respond_html(stream, "404 Not Found", "ファイルがありません");
+        return;
+    }
+    let file = std::path::Path::new("/usr/share/yadoos/spice-html5").join(rel);
+    let Ok(bytes) = std::fs::read(&file) else {
+        respond_html(stream, "404 Not Found", "spice-html5ファイルがありません（イメージに同梱されていません）");
+        return;
+    };
+    let ctype = if rel.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if rel.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if rel.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    respond(stream, "200 OK", ctype, &bytes, &[]);
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::new();
+    for c in text.chars() {
+        let v = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 26,
+            '0'..='9' => c as u32 - '0' as u32 + 52,
+            '+' => 62,
+            '/' => 63,
+            '=' => break,
+            c if c.is_whitespace() => continue,
+            _ => return Err("base64が不正です".into()),
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        let mut acc: u32 = 0;
+        for (i, v) in chunk.iter().enumerate() {
+            acc |= v << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Receiver side of live migration (see migrate.rs protocol).
+fn migrate_prepare(form: &HashMap<String, String>) -> Result<String, String> {
+    let vm_id: u32 = form
+        .get("vm_id")
+        .and_then(|v| v.parse().ok())
+        .ok_or("vm_idが不正です")?;
+    if vm::is_running(vm_id) {
+        return Err(format!("VM {vm_id}はこのホストで稼働中のため受け入れできません"));
+    }
+    let config_text = form.get("config").cloned().unwrap_or_default();
+    let report = vm::parse_config_report(&config_text);
+    if !report.errors.is_empty() {
+        return Err(format!("VM定義が不正です: {}", report.errors.join(" / ")));
+    }
+    let mut def = report
+        .config
+        .vms
+        .into_iter()
+        .find(|v| v.id == vm_id)
+        .ok_or("VM定義が含まれていません")?;
+    def.normalize();
+    def.migrated_to.clear();
+    def.autostart = false;
+    def.watchdog = false;
+    def.wol = false;
+    def.pool = "default".into();
+    def.vnc_external = false;
+    def.spice_external = false;
+    if def.spice_enabled && def.spice_password.is_empty() {
+        def.spice_password = crate::spice::generate_spice_password();
+    }
+    // Install/replace the stopped definition.
+    let def_commit = def.clone();
+    vm::save_config_mutated(|cfg| {
+        validate_vm_public(&def_commit, cfg)?;
+        match cfg.vms.iter_mut().find(|v| v.id == vm_id) {
+            Some(slot) => *slot = def_commit.clone(),
+            None => cfg.vms.push(def_commit.clone()),
+        }
+        Ok(())
+    })?;
+    crate::settings::adopt(vm::config_snapshot().host);
+    // Empty own disks at configured sizes (block migration fills).
+    let data = vm::data_dir();
+    let dir = vm::vm_dir(&data, vm_id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("VMフォルダ作成失敗: {e}"))?;
+    for (i, disk) in def.disks.iter().enumerate() {
+        if disk.is_attached() {
+            continue;
+        }
+        let path = vm::disk_path_for_arch(&data, vm_id, i, &def.arch);
+        let _ = std::fs::remove_file(&path);
+        vm::qemu_img(&[
+            "create".into(),
+            "-f".into(),
+            "qcow2".into(),
+            path.to_string_lossy().into_owned(),
+            format!("{}G", disk.size_gib),
+        ])
+        .map_err(|e| format!("ディスク{}の作成に失敗しました: {e}", i + 1))?;
+    }
+    let nvram_b64 = form.get("nvram_b64").cloned().unwrap_or_default();
+    if !nvram_b64.trim().is_empty() {
+        let bytes = base64_decode(&nvram_b64)?;
+        std::fs::write(dir.join("nvram.fd"), bytes)
+            .map_err(|e| format!("NVRAM書き込み失敗: {e}"))?;
+    }
+    let port = 14400u16 + (vm_id - 100) as u16;
+    let nbd_port = 15400u16 + (vm_id - 100) as u16;
+    vm::set_incoming(vm_id, port);
+    let msg = match vm::start_vm(vm_id) {
+        Ok(msg) => msg,
+        Err(e) => {
+            vm::clear_incoming(vm_id);
+            return Err(format!("移行先VMの起動に失敗しました: {e}"));
+        }
+    };
+    // QEMU 11 removed blk= block migration; disks move via
+    // NBD mirror instead. Export each own disk writable while
+    // the guest waits for incoming migration.
+    let bind = crate::state::shared()
+        .ip
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| "0.0.0.0".into());
+    let nbd_result = (|| -> Result<(), String> {
+        vm::qmp(
+            vm_id,
+            &format!(
+                "{{\"execute\":\"nbd-server-start\",\"arguments\":{{\"addr\":{{\"type\":\"inet\",\"data\":{{\"host\":{},\"port\":\"{nbd_port}\"}}}}}}}}",
+                crate::json::quoted(&bind)
+            ),
+        )?;
+        for (i, disk) in def.disks.iter().enumerate() {
+            if disk.is_attached() {
+                continue;
+            }
+            vm::qmp(
+                vm_id,
+                &format!(
+                    "{{\"execute\":\"block-export-add\",\"arguments\":{{\"id\":\"mig-hd{i}\",\"node-name\":\"hd{i}\",\"type\":\"nbd\",\"name\":\"hd{i}\",\"writable\":true}}}}"
+                ),
+            )
+            .map_err(|e| format!("ディスク{}のNBDエクスポートに失敗しました: {e}", i + 1))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = nbd_result {
+        let _ = vm::force_stop_vm(vm_id);
+        return Err(format!("移行先NBD準備に失敗しました: {e}"));
+    }
+    state::log_line(format!(
+        "[migrate] VM {vm_id} incoming準備完了 port={port} nbd={nbd_port}: {msg}"
+    ));
+    Ok(format!(
+        "{{\"ok\":true,\"port\":{port},\"nbd_port\":{nbd_port},\"message\":{}}}",
+        crate::json::quoted(&msg)
+    ))
+}
+
+fn validate_vm_public(def: &VmDef, cfg: &vm::Config) -> Result<(), String> {
+    vm::validate_vm(def, cfg, Some(def.id))
+}
+
 fn handle_api_token(stream: &mut dyn ReadWrite, req: &Request, token: &str) {
     let Some(scope) = crate::ops::verify_token(token) else {
         respond(
@@ -7570,6 +10276,13 @@ fn handle_api_token(stream: &mut dyn ReadWrite, req: &Request, token: &str) {
             "200 OK",
             "application/json",
             api_status().as_bytes(),
+            &[],
+        ),
+        ("GET", "/api/history") => respond(
+            stream,
+            "200 OK",
+            "application/json",
+            history_json_for_query(&req.query).as_bytes(),
             &[],
         ),
         ("GET", "/metrics") => respond(
@@ -7644,6 +10357,75 @@ fn handle_api_token(stream: &mut dyn ReadWrite, req: &Request, token: &str) {
                 ),
             }
         }
+        ("POST", "/api/migrate/prepare") | ("POST", "/api/migrate/cancel") => {
+            if scope != "rw" {
+                respond(stream, "403 Forbidden", "application/json", b"{\"error\":\"read-only token\"}", &[]);
+                return;
+            }
+            let mut reader = BodyReader::new(stream, req);
+            let body = match reader.read_all(4 * 1024 * 1024) {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(e) => {
+                    respond(stream, "400 Bad Request", "text/plain; charset=utf-8", e.as_bytes(), &[]);
+                    return;
+                }
+            };
+            let form = form_parse(&body);
+            let result = if req.path == "/api/migrate/prepare" {
+                migrate_prepare(&form)
+            } else {
+                let vm_id: u32 = form.get("vm_id").and_then(|v| v.parse().ok()).unwrap_or(0);
+                if vm::is_running(vm_id) {
+                    // Only stop a VM still waiting for incoming:
+                    // guest never resumed means QMP status is
+                    // prelaunch/inmigrate. If running normally, do
+                    // nothing (never kill a migrated guest).
+                    let status = vm::hmp(vm_id, "info status").unwrap_or_default();
+                    if status.contains("prelaunch") || status.contains("inmigrate") {
+                        vm::force_stop_vm(vm_id).map(|m| {
+                            format!("{{\"ok\":true,\"message\":{}}}", crate::json::quoted(&m))
+                        })
+                    } else {
+                        Ok("{\"ok\":true,\"message\":\"guest already resumed; not stopping\"}".into())
+                    }
+                } else {
+                    Ok("{\"ok\":true,\"message\":\"not running\"}".into())
+                }
+            };
+            match result {
+                Ok(json) => respond(stream, "200 OK", "application/json", json.as_bytes(), &[]),
+                Err(e) => respond(
+                    stream,
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":{}}}", crate::json::quoted(&e)).as_bytes(),
+                    &[],
+                ),
+            }
+        }
+        ("POST", "/api/migrate/replica") => {
+            if scope != "rw" {
+                respond(stream, "403 Forbidden", "application/json", b"{\"error\":\"read-only token\"}", &[]);
+                return;
+            }
+            let result = receive_replica(stream, req);
+            match result {
+                Ok(msg) => respond(
+                    stream,
+                    "200 OK",
+                    "application/json",
+                    format!("{{\"ok\":true,\"message\":{}}}", crate::json::quoted(&msg)).as_bytes(),
+                    &[],
+                ),
+                Err(e) => respond(
+                    stream,
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"ok\":false,\"error\":{}}}", crate::json::quoted(&e)).as_bytes(),
+                    &[],
+                ),
+            }
+        }
         _ => respond(
             stream,
             "404 Not Found",
@@ -7652,6 +10434,77 @@ fn handle_api_token(stream: &mut dyn ReadWrite, req: &Request, token: &str) {
             &[],
         ),
     }
+}
+
+fn receive_replica(stream: &mut dyn ReadWrite, req: &Request) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let vm_id: u32 = req
+        .headers
+        .get("x-yadoos-vm-id")
+        .and_then(|v| v.parse().ok())
+        .ok_or("X-YadoOS-VM-Idヘッダが不正です")?;
+    if vm::is_running(vm_id) {
+        return Err(format!("VM {vm_id}はこのホストで稼働中のため複製を受け入れできません"));
+    }
+    let name = req
+        .headers
+        .get("x-yadoos-backup-name")
+        .cloned()
+        .unwrap_or_default();
+    if !crate::backup::valid_backup_name(&name) {
+        return Err(format!("バックアップ名が不正です: {name}"));
+    }
+    let want_sha = req
+        .headers
+        .get("x-yadoos-sha256")
+        .cloned()
+        .unwrap_or_default()
+        .to_lowercase();
+    let data = vm::data_dir();
+    let tmp_dir = data.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("tmp作成失敗: {e}"))?;
+    let tmp = tmp_dir.join(format!(".replica-{name}"));
+    let mut reader = BodyReader::new(stream, req);
+    let mut hasher = Sha256::new();
+    {
+        let mut file = std::fs::File::create(&tmp).map_err(|e| format!("受信ファイル作成失敗: {e}"))?;
+        loop {
+            if reader.pos < reader.buf.len() {
+                let chunk = &reader.buf[reader.pos..];
+                hasher.update(chunk);
+                file.write_all(chunk).map_err(|e| format!("受信書き込み失敗: {e}"))?;
+                reader.pos = reader.buf.len();
+            }
+            if reader.remaining == 0 {
+                break;
+            }
+            if !reader.fill() {
+                break;
+            }
+        }
+        file.sync_all().ok();
+    }
+    let got = format!("{:x}", hasher.finalize());
+    if !want_sha.is_empty() && got != want_sha {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("SHA-256が一致しません（転送破損）".into());
+    }
+    let backups = crate::backup::backups_dir();
+    std::fs::create_dir_all(&backups).map_err(|e| format!("backups作成失敗: {e}"))?;
+    let dest = backups.join(&name);
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("バックアップ配置失敗: {e}"))?;
+    let msg = crate::backup::restore_backup(&name, Some(vm_id))?;
+    // Replica stays stopped, autostart cleared.
+    let _ = vm::save_config_mutated(|cfg| {
+        if let Some(v) = cfg.vms.iter_mut().find(|v| v.id == vm_id) {
+            v.autostart = false;
+            v.migrated_to.clear();
+        }
+        Ok(())
+    });
+    crate::settings::adopt(vm::config_snapshot().host);
+    state::log_line(format!("[replica] VM {vm_id} 複製を受信・復元しました: {msg}"));
+    Ok(format!("VM {vm_id} の複製を復元しました（停止状態）: {msg}"))
 }
 
 fn json_escape(s: &str) -> String {
@@ -7703,6 +10556,21 @@ mod role_tests {
         assert!(role_gate(Role::Viewer, "POST", "/vm/action").is_err());
         assert!(role_gate(Role::Viewer, "GET", "/config/export").is_err());
         assert!(role_gate(Role::Viewer, "GET", "/backup/download").is_err());
+        // v0.12.0: diag download / notify / external backup are
+        // admin-only; VM firewall is an operator VM operation.
+        assert!(role_gate(Role::Admin, "POST", "/host/diag").is_ok());
+        assert!(role_gate(Role::Admin, "GET", "/host/diag/download").is_ok());
+        assert!(role_gate(Role::Operator, "POST", "/host/diag").is_err());
+        assert!(role_gate(Role::Operator, "GET", "/host/diag/download").is_err());
+        assert!(role_gate(Role::Viewer, "GET", "/host/diag/download").is_err());
+        assert!(role_gate(Role::Operator, "POST", "/host/notify/test").is_err());
+        assert!(role_gate(Role::Operator, "POST", "/backup/external").is_err());
+        assert!(role_gate(Role::Operator, "POST", "/backup/external/settings").is_err());
+        assert!(role_gate(Role::Viewer, "POST", "/backup/external").is_err());
+        assert!(role_gate(Role::Operator, "POST", "/vm/firewall").is_ok());
+        assert!(role_gate(Role::Viewer, "POST", "/vm/firewall").is_err());
+        assert!(role_gate(Role::Viewer, "GET", "/api/history").is_ok());
+        assert!(role_gate(Role::Operator, "POST", "/host/history-settings").is_err());
     }
 }
 

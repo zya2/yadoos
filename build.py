@@ -51,7 +51,7 @@ ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 CACHE = BUILD / "cache"
 ROOTFS = BUILD / "rootfs"
-VERSION = "0.11.0"
+VERSION = "0.13.0"
 
 # build.py VERSION and Cargo.toml must agree (the binary reports
 # CARGO_PKG_VERSION; the ISO marker / starter names come from here).
@@ -95,8 +95,8 @@ PACKAGES = [
     "qemu-hw-display-virtio-gpu-pci",
     "qemu-img",
     # Alpine splits virtio-vga into a subpackage; the detailed VM
-    # settings expose it as a video adapter choice. (QXL is not
-    # offered: its module needs the SPICE/EGL/Mesa stack.)
+    # settings expose it as a video adapter choice. (QXL comes
+    # from extract_spice below, not PACKAGES.)
     "qemu-hw-display-virtio-vga",
     # USB host passthrough (usb-host device; pulls libusb) so an
     # FTDI serial adapter can be handed to a TokiOS guest with its
@@ -129,6 +129,36 @@ PACKAGES = [
     "sdl2", "sdl2_ttf", "libx11", "libxi", "libdrm",
     "fontconfig", "libjpeg-turbo", "libflac", "sqlite-libs",
     "portaudio", "portmidi", "alsa-lib",
+    # v0.12.0: TPM 2.0/1.2 emulation for Secure Boot guests
+    # (swtpm + libtpms), and the PC-98 guest display path:
+    # DOSBox-X (built from pinned source, see build_dosbox_x)
+    # renders into Xvfb, x11vnc serves it on the VM's internal
+    # VNC port. X68/MSX reuse the MAME binary above.
+    "swtpm", "x11vnc",
+    # v0.13.0: btrfs storage pools (single/mirror, device add).
+    "btrfs-progs",
+    # v0.13.0 SPICE console is deliberately NOT in PACKAGES:
+    # resolving qemu-hw-display-qxl / qemu-chardev-spice /
+    # qemu-audio-spice / qemu-hw-usb-redirect / spice normally
+    # drags in 34 extra packages (+259MB installed: llvm23-libs
+    # 189MB + Mesa 45MB via ui-opengl -> libgbm -> mesa, and the
+    # full GStreamer plugin tree). extract_spice() below takes
+    # only the .so files QEMU/libspice-server actually load
+    # (~6.3MB), the same extract-only pattern as Xvfb/MAME.
+    # SDL2's X11 video driver dlopens these at runtime (not
+    # DT_NEEDED, so package deps do not pull them); without
+    # libXcursor/libXss the driver reports "x11 not available"
+    # and DOSBox-X exits (found in nested-YadoOS evidence).
+    "libxcursor", "libxscrnsaver",
+    # Xvfb runtime libs (the xvfb binary itself is extracted
+    # alone in extract_xvfb: its package depends on mesa-egl,
+    # which drags Mesa+LLVM ~230MB into the RAM initramfs for a
+    # GL stack the headless framebuffer never uses; libGL is
+    # already stubbed for MAME). xkbcomp + xkeyboard-config +
+    # core fonts are what Xvfb needs to start with a keymap.
+    "libxau", "libxdmcp", "libxfont2", "nettle",
+    "xkbcomp", "xkeyboard-config",
+    "font-cursor-misc", "font-misc-misc",
 ]
 
 # MAME for the FM TOWNS guest (v0.11.0). Alpine v3.25 main/
@@ -141,6 +171,74 @@ MAME_APK_URL = ("https://dl-cdn.alpinelinux.org/alpine/edge/testing/"
                 "x86_64/mame-0.285-r2.apk")
 MAME_APK_SHA256 = ("edbea7d13460a95c50248319a3792f0ffd356f29b3742ada20ac19512f5c4e36")
 MAME_VERSION = "0.285"
+
+# C-BIOS 0.29 for the MSX guest (v0.12.0): open-source MSX BIOS
+# (BSD-style licence, doc/cbios.txt in the zip), so the MSX VM
+# boots cartridges without user ROMs. Pinned zip + SHA-256;
+# only the JP MSX2 main/sub/disk ROMs + licence text are taken.
+CBIOS_URL = ("https://downloads.sourceforge.net/project/cbios/"
+             "cbios/0.29/cbios-0.29.zip")
+CBIOS_SHA256 = ("b4b8c5d087d7346b5456c0bbd392e4ea2e6d5d8bdeef4336d95a83f761cfc16b")
+CBIOS_FILES = (
+    "cbios-0.29/roms/cbios_main_msx2_jp.rom",
+    "cbios-0.29/roms/cbios_sub.rom",
+    "cbios-0.29/roms/cbios_disk.rom",
+    "cbios-0.29/doc/cbios.txt",
+)
+
+# DOSBox-X for the PC-98 guest (v0.12.0): Alpine has no
+# dosbox-x package and upstream ships no Linux binary, so the
+# pinned source tarball is built against Alpine musl/SDL2 in a
+# throwaway Alpine build root (see build_dosbox_x). PC-98 mode
+# (machine=pc98) with the built-in BIOS boots without user ROMs;
+# contrib/fonts/FREECG98.BMP is the free PC-98 font it loads.
+DOSBOX_X_VERSION = "2026.12.01"
+DOSBOX_X_URL = ("https://github.com/joncampbell123/dosbox-x/archive/"
+                f"refs/tags/dosbox-x-v{DOSBOX_X_VERSION}.tar.gz")
+DOSBOX_X_SHA256 = ("992444184a171980e7d9b729a6446bacd1ad42003f0314c18587c1fabf6007fe")
+
+# spice-html5 browser client (v0.13.0 SPICE console): pinned
+# master-commit tarball (upstream has no recent release),
+# LGPLv3+. Only spice.css + src/*.js + src/thirdparty/*.js and
+# the licence texts are bundled under
+# usr/share/yadoos/spice-html5/; the entry HTML is generated
+# by the Web GUI (src/main.js is the module entry point).
+SPICE_HTML5_COMMIT = "85262d0a4f9c0d9996575e0afa57d680fcf5bd6f"
+SPICE_HTML5_URL = ("https://gitlab.freedesktop.org/spice/spice-html5/"
+                   f"-/archive/{SPICE_HTML5_COMMIT}/"
+                   f"spice-html5-{SPICE_HTML5_COMMIT}.tar.gz")
+SPICE_HTML5_SHA256 = ("679d08ed49db48f9fc815c2d9a0324a9e162feedfe301c4d1c8af89d942f1275")
+
+# SPICE extract-only table (v0.13.0): Alpine package -> member
+# path prefixes to take (soname symlink + versioned real file
+# both match a prefix). Versions follow the Alpine index like
+# extract_xvfb; the file set is the DT_NEEDED closure verified
+# against QEMU 11.1.4 / spice-server 0.16.0: ui-opengl.so is
+# mandatory (without it QEMU does not recognise -spice at
+# all), libspice-server needs the GStreamer core libs (but no
+# gst plugins: the plugin directory stays pruned) and orc,
+# ui-opengl needs libepoxy + libgbm. Everything else
+# (glib/gobject/pixman/ssl/crypto/opus/jpeg/lz4/sasl/
+# stdc++/libdrm/expat/intl/gmodule) is already in the rootfs
+# via PACKAGES.
+SPICE_EXTRACT = (
+    ("qemu-hw-display-qxl", ("usr/lib/qemu/hw-display-qxl.so",)),
+    ("qemu-chardev-spice", ("usr/lib/qemu/chardev-spice.so",)),
+    ("qemu-audio-spice", ("usr/lib/qemu/audio-spice.so",)),
+    ("qemu-hw-usb-redirect", ("usr/lib/qemu/hw-usb-redirect.so",)),
+    ("qemu-ui-spice-core", ("usr/lib/qemu/ui-spice-core.so",)),
+    ("qemu-ui-opengl", ("usr/lib/qemu/ui-opengl.so",)),
+    ("spice", ("usr/lib/libspice-server.so.1",)),
+    ("libusbredirparser", ("usr/lib/libusbredirparser.so.1",)),
+    ("gstreamer", ("usr/lib/libgstreamer-1.0.so.0",
+                   "usr/lib/libgstbase-1.0.so.0")),
+    ("gst-plugins-base", ("usr/lib/libgstapp-1.0.so.0",
+                          "usr/lib/libgstvideo-1.0.so.0",
+                          "usr/lib/libgstallocators-1.0.so.0")),
+    ("orc", ("usr/lib/liborc-0.4.so.0",)),
+    ("libepoxy", ("usr/lib/libepoxy.so.0",)),
+    ("mesa-gbm", ("usr/lib/libgbm.so.1",)),
+)
 
 # Kernel: generic real-hardware build (not linux-virt). Modules are
 # shipped decompressed; build.py resolves the dependency closure of the
@@ -182,12 +280,19 @@ MODULE_SEEDS = [
     "kvm", "kvm_intel", "kvm_amd", "tun", "bridge", "vhost_net", "vhost",
     "8021q", "vfio", "vfio_pci", "vfio_iommu_type1",
     "nf_tables", "nf_conntrack", "nft_ct",
+    # Per-VM firewall (v0.12.0): bridge-family nftables hooks.
+    "nft_meta_bridge", "nf_conntrack_bridge", "nft_reject_bridge",
     # USB serial (guest passthrough candidates)
     "usbserial", "ftdi_sio", "cp210x", "ch341", "pl2303", "cdc_acm",
     # filesystems for the persistent partitions, plus ISO live
     # media: CD-ROM (isofs/udf), Ventoy .iso file (loop), and
     # Ventoy/Rufus USB partitions (exfat/ntfs3).
-    "vfat", "ext4", "nls_cp437", "nls_iso8859_1", "nls_utf8", "crc32c_cryptoapi",
+    # btrfs pools (v0.13.0): closure pulls libblake2b via
+    # modules.dep; zstd (crypto API, for compress=zstd) and
+    # crc32c_cryptoapi are requested by name at runtime, so
+    # they are seeded explicitly. (There is no zstd_compress
+    # or libcrc32c module in linux-lts.)
+    "vfat", "ext4", "btrfs", "raid6_pq", "xor", "zstd", "nls_cp437", "nls_iso8859_1", "nls_utf8", "crc32c_cryptoapi",
     "isofs", "udf", "loop", "exfat", "ntfs3",
     # storage: SATA/AHCI, IDE, NVMe, USB, MMC/SD, virtio
     "ahci", "ata_piix", "ata_generic", "sata_nv", "sata_sil", "sata_sil24",
@@ -1161,20 +1266,88 @@ def extract_mame() -> None:
     print(f"  mame {MAME_VERSION} (fmtowns): {dest.stat().st_size:,} bytes")
 
 
-# Symbols MAME imports from libGL/libpulse (nm -D on 0.285).
-# Headless operation never calls them; the stubs exist only so
-# the musl loader can resolve DT_NEEDED without Mesa/LLVM or
-# PulseAudio/GStreamer in the RAM-resident initramfs.
+# Symbols MAME (0.285) and Xvfb (21.1, v0.12.0 PC-98 display)
+# import from libGL (nm -D). Neither calls them headless:
+# MAME uses SDL dummy video, Xvfb has no GLX clients here.
 MAME_GL_SYMBOLS = (
-    "glBegin glBindTexture glBlendFunc glClear glClearColor "
-    "glClearDepth glColor4f glDeleteTextures glDepthFunc "
-    "glDisable glDisableClientState glDrawArrays glEnable "
-    "glEnableClientState glEnd glFinish glGenTextures glGetError "
-    "glGetIntegerv glGetString glGetTexLevelParameteriv glHint "
-    "glLineWidth glLoadIdentity glMatrixMode glOrtho glPixelStorei "
-    "glPointSize glPopAttrib glPushAttrib glShadeModel "
-    "glTexCoordPointer glTexImage2D glTexParameteri glTexSubImage2D "
-    "glVertex2f glVertexPointer glViewport"
+    "glAccum glActiveTextureARB glAlphaFunc glAreTexturesResident "
+    "glBegin glBindTexture glBitmap glBlendColor "
+    "glBlendEquation glBlendFunc glCallList glCallLists "
+    "glClear glClearAccum glClearColor glClearDepth "
+    "glClearIndex glClearStencil glClipPlane glColor3bv "
+    "glColor3dv glColor3fv glColor3iv glColor3sv "
+    "glColor3ubv glColor3uiv glColor3usv glColor4bv "
+    "glColor4dv glColor4f glColor4fv glColor4iv "
+    "glColor4sv glColor4ubv glColor4uiv glColor4usv "
+    "glColorMask glColorMaterial glColorPointer glColorSubTable "
+    "glColorTable glColorTableParameterfv glColorTableParameteriv glConvolutionFilter1D "
+    "glConvolutionFilter2D glConvolutionParameterf glConvolutionParameterfv glConvolutionParameteri "
+    "glConvolutionParameteriv glCopyColorSubTable glCopyColorTable glCopyConvolutionFilter1D "
+    "glCopyConvolutionFilter2D glCopyPixels glCopyTexImage1D glCopyTexImage2D "
+    "glCopyTexSubImage1D glCopyTexSubImage2D glCopyTexSubImage3D glCullFace "
+    "glDeleteLists glDeleteTextures glDepthFunc glDepthMask "
+    "glDepthRange glDisable glDisableClientState glDrawArrays "
+    "glDrawBuffer glDrawPixels glEdgeFlagPointer glEdgeFlagv "
+    "glEnable glEnableClientState glEnd glEndList "
+    "glEvalCoord1dv glEvalCoord1fv glEvalCoord2dv glEvalCoord2fv "
+    "glEvalMesh1 glEvalMesh2 glEvalPoint1 glEvalPoint2 "
+    "glFeedbackBuffer glFinish glFlush glFogf "
+    "glFogfv glFogi glFogiv glFrontFace "
+    "glFrustum glGenLists glGenTextures glGetBooleanv "
+    "glGetClipPlane glGetColorTable glGetColorTableParameterfv glGetColorTableParameteriv "
+    "glGetConvolutionFilter glGetConvolutionParameterfv glGetConvolutionParameteriv glGetDoublev "
+    "glGetError glGetFloatv glGetHistogram glGetHistogramParameterfv "
+    "glGetHistogramParameteriv glGetIntegerv glGetLightfv glGetLightiv "
+    "glGetMapdv glGetMapfv glGetMapiv glGetMaterialfv "
+    "glGetMaterialiv glGetMinmax glGetMinmaxParameterfv glGetMinmaxParameteriv "
+    "glGetPixelMapfv glGetPixelMapuiv glGetPixelMapusv glGetPolygonStipple "
+    "glGetSeparableFilter glGetString glGetTexEnvfv glGetTexEnviv "
+    "glGetTexGendv glGetTexGenfv glGetTexGeniv glGetTexImage "
+    "glGetTexLevelParameterfv glGetTexLevelParameteriv glGetTexParameterfv glGetTexParameteriv "
+    "glHint glHistogram glIndexMask glIndexPointer "
+    "glIndexdv glIndexfv glIndexiv glIndexsv "
+    "glIndexubv glInitNames glIsEnabled glIsList "
+    "glIsTexture glLightModelf glLightModelfv glLightModeli "
+    "glLightModeliv glLightf glLightfv glLighti "
+    "glLightiv glLineStipple glLineWidth glListBase "
+    "glLoadIdentity glLoadMatrixd glLoadMatrixf glLoadName "
+    "glLogicOp glMap1d glMap1f glMap2d "
+    "glMap2f glMapGrid1d glMapGrid1f glMapGrid2d "
+    "glMapGrid2f glMaterialf glMaterialfv glMateriali "
+    "glMaterialiv glMatrixMode glMinmax glMultMatrixd "
+    "glMultMatrixf glMultiTexCoord1dvARB glMultiTexCoord1fvARB glMultiTexCoord1ivARB "
+    "glMultiTexCoord1svARB glMultiTexCoord2dvARB glMultiTexCoord2fvARB glMultiTexCoord2ivARB "
+    "glMultiTexCoord2svARB glMultiTexCoord3dvARB glMultiTexCoord3fvARB glMultiTexCoord3ivARB "
+    "glMultiTexCoord3svARB glMultiTexCoord4dvARB glMultiTexCoord4fvARB glMultiTexCoord4ivARB "
+    "glMultiTexCoord4svARB glNewList glNormal3bv glNormal3dv "
+    "glNormal3fv glNormal3iv glNormal3sv glNormalPointer "
+    "glOrtho glPassThrough glPixelMapfv glPixelMapuiv "
+    "glPixelMapusv glPixelStoref glPixelStorei glPixelTransferf "
+    "glPixelTransferi glPixelZoom glPointSize glPolygonMode "
+    "glPolygonOffset glPolygonStipple glPopAttrib glPopMatrix "
+    "glPopName glPrioritizeTextures glPushAttrib glPushMatrix "
+    "glPushName glRasterPos2dv glRasterPos2fv glRasterPos2iv "
+    "glRasterPos2sv glRasterPos3dv glRasterPos3fv glRasterPos3iv "
+    "glRasterPos3sv glRasterPos4dv glRasterPos4fv glRasterPos4iv "
+    "glRasterPos4sv glReadBuffer glReadPixels glRectdv "
+    "glRectfv glRectiv glRectsv glRenderMode "
+    "glResetHistogram glResetMinmax glRotated glRotatef "
+    "glScaled glScalef glScissor glSelectBuffer "
+    "glSeparableFilter2D glShadeModel glStencilFunc glStencilMask "
+    "glStencilOp glTexCoord1dv glTexCoord1fv glTexCoord1iv "
+    "glTexCoord1sv glTexCoord2dv glTexCoord2fv glTexCoord2iv "
+    "glTexCoord2sv glTexCoord3dv glTexCoord3fv glTexCoord3iv "
+    "glTexCoord3sv glTexCoord4dv glTexCoord4fv glTexCoord4iv "
+    "glTexCoord4sv glTexCoordPointer glTexEnvf glTexEnvfv "
+    "glTexEnvi glTexEnviv glTexGend glTexGendv "
+    "glTexGenf glTexGenfv glTexGeni glTexGeniv "
+    "glTexImage1D glTexImage2D glTexImage3D glTexParameterf "
+    "glTexParameterfv glTexParameteri glTexParameteriv glTexSubImage1D "
+    "glTexSubImage2D glTexSubImage3D glTranslated glTranslatef "
+    "glVertex2dv glVertex2f glVertex2fv glVertex2iv "
+    "glVertex2sv glVertex3dv glVertex3fv glVertex3iv "
+    "glVertex3sv glVertex4dv glVertex4fv glVertex4iv "
+    "glVertex4sv glVertexPointer glViewport glXGetProcAddressARB "
 ).split()
 MAME_PULSE_SYMBOLS = (
     "pa_channel_position_to_pretty_string pa_context_connect "
@@ -1236,6 +1409,356 @@ def build_mame_stubs() -> None:
         os.chmod(out, 0o755)
 
 
+def extract_cbios() -> None:
+    """MSX guest BIOS (v0.12.0): pinned C-BIOS 0.29 JP ROMs.
+
+    retro.rs renames these to the nms8250 ROM filenames at VM
+    start; the licence text ships beside them.
+    """
+    archive = fetch(CBIOS_URL, CACHE / "cbios-0.29.zip")
+    digest = sha256(archive)
+    if digest != CBIOS_SHA256:
+        raise SystemExit(
+            f"cbios zip sha256 mismatch: {digest} != {CBIOS_SHA256}")
+    dest_dir = ROOTFS / "usr/share/yadoos/cbios"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as z:
+        for name in CBIOS_FILES:
+            data = z.read(name)
+            dest = dest_dir / Path(name).name
+            dest.write_bytes(data)
+            os.chmod(dest, 0o644)
+    print(f"  cbios 0.29 (msx): {sum((dest_dir / Path(n).name).stat().st_size for n in CBIOS_FILES):,} bytes")
+
+
+def extract_xvfb(packages: dict) -> None:
+    """PC-98 display server (v0.12.0): Xvfb binary only.
+
+    The xvfb package depends on mesa-egl (Mesa+LLVM); the
+    binary's real DT_NEEDED set is libGL (stubbed for MAME),
+    libXau/libXdmcp/libXfont2/libnettle/libpixman + musl, all
+    in PACKAGES. xkbcomp/xkeyboard-config/fonts come via
+    PACKAGES too.
+    """
+    apk = download_package(packages["xvfb"])
+    with tarfile.open(apk) as tar:
+        member = tar.getmember("usr/bin/Xvfb")
+        data = tar.extractfile(member)
+        assert data is not None
+        dest = ROOTFS / "usr/bin/Xvfb"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(data, out)
+        os.chmod(dest, 0o755)
+    print(f"  Xvfb (pc98): {dest.stat().st_size:,} bytes")
+
+
+def extract_spice(packages: dict) -> None:
+    """SPICE console (v0.13.0): QEMU modules + libspice-server
+    closure only, extracted from their Alpine packages without
+    resolving dependencies (see SPICE_EXTRACT; normal resolution
+    is +259MB of Mesa/LLVM/GStreamer-plugins the headless SPICE
+    server never loads).
+
+    Must run AFTER prune_rootfs(): prune drops libepoxy/libgbm
+    (graphics stack) and ui-opengl, which SPICE needs.
+    """
+    total = 0
+    for pkg_name, prefixes in SPICE_EXTRACT:
+        apk = download_package(packages[pkg_name])
+        found = set()
+        with tarfile.open(apk) as tar:
+            for member in tar.getmembers():
+                name = member.name
+                if not any(name == p or name.startswith(p + ".")
+                           for p in prefixes):
+                    continue
+                if ".." in Path(name).parts or Path(name).is_absolute():
+                    raise SystemExit(f"unsafe path in {apk.name}: {name!r}")
+                dest = ROOTFS / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if member.issym():
+                    if dest.exists() or dest.is_symlink():
+                        dest.unlink()
+                    os.symlink(member.linkname, dest)
+                elif member.isfile():
+                    data = tar.extractfile(member)
+                    assert data is not None
+                    with open(dest, "wb") as out:
+                        shutil.copyfileobj(data, out)
+                    os.chmod(dest, 0o755)
+                    total += dest.stat().st_size
+                else:
+                    continue
+                found.add(next(p for p in prefixes
+                               if name == p or name.startswith(p + ".")))
+        missing = [p for p in prefixes if p not in found]
+        if missing:
+            raise SystemExit(
+                f"SPICE files missing in {apk.name}: {missing} "
+                "(Alpine layout changed; update SPICE_EXTRACT)")
+    # Fail loudly if anything SPICE loads at runtime is absent:
+    # the extracted set plus the DT_NEEDED libs PACKAGES provides.
+    for lib in ("usr/lib/qemu/hw-display-qxl.so",
+                "usr/lib/qemu/chardev-spice.so",
+                "usr/lib/qemu/audio-spice.so",
+                "usr/lib/qemu/hw-usb-redirect.so",
+                "usr/lib/qemu/ui-spice-core.so",
+                "usr/lib/qemu/ui-opengl.so",
+                "usr/lib/libspice-server.so.1",
+                "usr/lib/libusbredirparser.so.1",
+                "usr/lib/libgstreamer-1.0.so.0",
+                "usr/lib/libgstbase-1.0.so.0",
+                "usr/lib/libgstapp-1.0.so.0",
+                "usr/lib/libgstvideo-1.0.so.0",
+                "usr/lib/libgstallocators-1.0.so.0",
+                "usr/lib/liborc-0.4.so.0",
+                "usr/lib/libepoxy.so.0",
+                "usr/lib/libgbm.so.1",
+                # DT_NEEDED already provided via PACKAGES:
+                "usr/lib/libglib-2.0.so.0", "usr/lib/libgobject-2.0.so.0",
+                "usr/lib/libgmodule-2.0.so.0", "usr/lib/libintl.so.8",
+                "usr/lib/libpixman-1.so.0", "usr/lib/libssl.so.3",
+                "usr/lib/libcrypto.so.3", "usr/lib/libopus.so.0",
+                "usr/lib/libjpeg.so.8", "usr/lib/liblz4.so.1",
+                "usr/lib/libsasl2.so.3", "usr/lib/libstdc++.so.6",
+                "usr/lib/libdrm.so.2", "usr/lib/libexpat.so.1",
+                "usr/lib/libz.so.1"):
+        if not (ROOTFS / lib).exists():
+            raise SystemExit(f"SPICE runtime missing after extract: {lib}")
+    print(f"  spice (qxl/chardev/audio/usbredir/ui-opengl): "
+          f"{total:,} bytes extracted")
+
+
+def extract_spice_html5() -> None:
+    """spice-html5 browser client (v0.13.0, LGPLv3+): pinned
+    tarball, SHA-256 checked. Bundles spice.css, src/*.js,
+    src/thirdparty/*.js and the licence texts under
+    usr/share/yadoos/spice-html5/ (the Web GUI generates the
+    entry HTML and serves these files)."""
+    archive = fetch(SPICE_HTML5_URL,
+                    CACHE / f"spice-html5-{SPICE_HTML5_COMMIT[:12]}.tar.gz")
+    digest = sha256(archive)
+    if digest != SPICE_HTML5_SHA256:
+        raise SystemExit(
+            f"spice-html5 tarball sha256 mismatch: {digest} != "
+            f"{SPICE_HTML5_SHA256}")
+    dest_dir = ROOTFS / "usr/share/yadoos/spice-html5"
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    (dest_dir / "src/thirdparty").mkdir(parents=True)
+    counts = {"css": 0, "js": 0, "thirdparty": 0, "licence": 0}
+    total = 0
+    with tarfile.open(archive) as tar:
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            parts = Path(member.name).parts
+            if len(parts) < 2 or ".." in parts:
+                continue
+            rel = Path(*parts[1:])  # strip spice-html5-<commit>/
+            if rel == Path("spice.css"):
+                kind = "css"
+            elif rel.parent == Path("src") and rel.suffix == ".js":
+                kind = "js"
+            elif rel.parent == Path("src/thirdparty") and rel.suffix == ".js":
+                kind = "thirdparty"
+            elif rel.parent == Path(".") and rel.name.startswith("COPYING"):
+                kind = "licence"
+            else:
+                continue
+            data = tar.extractfile(member)
+            assert data is not None
+            dest = dest_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(dest, "wb") as out:
+                shutil.copyfileobj(data, out)
+            os.chmod(dest, 0o644)
+            counts[kind] += 1
+            total += dest.stat().st_size
+    # Pinned commit: exact file counts, so a layout change or a
+    # truncated bundle fails here instead of in the browser.
+    expected = {"css": 1, "js": 24, "thirdparty": 5, "licence": 2}
+    if counts != expected:
+        raise SystemExit(
+            f"spice-html5 bundle mismatch: {counts} != {expected}")
+    for required in ("spice.css", "src/main.js", "COPYING",
+                     "COPYING.LESSER"):
+        if not (dest_dir / required).exists():
+            raise SystemExit(f"spice-html5 file missing: {required}")
+    print(f"  spice-html5 {SPICE_HTML5_COMMIT[:12]}: "
+          f"{sum(counts.values())} files, {total:,} bytes")
+
+
+def build_dosbox_x(packages: dict, provides: dict) -> None:
+    """PC-98 guest engine (v0.12.0): build DOSBox-X from the
+    pinned source tarball against Alpine musl + SDL2.
+
+    Alpine has no dosbox-x package (dosbox-staging has no
+    PC-98 mode) and upstream ships no Linux binary. The build
+    runs in a throwaway Alpine build root (gcc/g++/autotools/
+    SDL2-dev extracted from apks, executed through the musl
+    loader with wrapper scripts, since the build host is
+    glibc). The result is cached in build/cache keyed by the
+    source SHA-256; a cache hit skips the ~minutes-long build.
+    Failure is fatal with the log tail shown: silently dropping
+    PC-98 would break the v0.12.0 contract (the MAME pc9821
+    fallback needs user ROMs and is not a substitute).
+    """
+    cached = CACHE / f"dosbox-x-{DOSBOX_X_VERSION}-musl"
+    font_cached = CACHE / f"FREECG98-{DOSBOX_X_VERSION}.BMP"
+    dest = ROOTFS / "usr/bin/dosbox-x"
+    font_dest = ROOTFS / "usr/share/yadoos/dosbox-x/FREECG98.BMP"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    font_dest.parent.mkdir(parents=True, exist_ok=True)
+    if cached.exists() and font_cached.exists():
+        shutil.copy2(cached, dest)
+        os.chmod(dest, 0o755)
+        shutil.copy2(font_cached, font_dest)
+        print(f"  dosbox-x {DOSBOX_X_VERSION} (pc98, cached): "
+              f"{dest.stat().st_size:,} bytes")
+        return
+    tarball = fetch(DOSBOX_X_URL,
+                    CACHE / f"dosbox-x-v{DOSBOX_X_VERSION}.tar.gz")
+    digest = sha256(tarball)
+    if digest != DOSBOX_X_SHA256:
+        raise SystemExit(
+            f"dosbox-x tarball sha256 mismatch: {digest} != "
+            f"{DOSBOX_X_SHA256} (bump DOSBOX_X_VERSION/SHA256 together)")
+    # --- Alpine build root (compiler + autotools + SDL2-dev).
+    # sdl2-dev depends on mesa-dev; Mesa/LLVM/clang are skipped
+    # (headers/libs DOSBox-X links are SDL2/libpng/zlib/ALSA/X11).
+    wanted = ["gcc", "g++", "autoconf", "automake", "libtool",
+              "m4", "make", "pkgconf", "musl-dev", "linux-headers",
+              "sdl2-dev", "libpng-dev", "zlib-dev", "alsa-lib-dev",
+              "libx11-dev", "libxext-dev"]
+    pkgs = [p for p in resolve(wanted, packages, provides)
+            if not p["P"].startswith(
+                ("mesa", "llvm", "clang", "spirv", "libclc", "wayland"))]
+    broot = BUILD / "dosbox-build-root"
+    if broot.exists():
+        shutil.rmtree(broot)
+    broot.mkdir(parents=True)
+    for pkg in pkgs:
+        extract_apk(download_package(pkg), broot)
+    # Wrapper scripts: run Alpine (musl) tools through the musl
+    # loader on the glibc build host. gcc's cc1/cc1plus/collect2
+    # get in-place wrappers because the driver execs them by
+    # absolute path; as/ld/ar/... are found via -B<wrappers>.
+    wrappers = BUILD / "dosbox-wrappers"
+    if wrappers.exists():
+        shutil.rmtree(wrappers)
+    wrappers.mkdir(parents=True)
+    loader = broot / "lib/ld-musl-x86_64.so.1"
+    libpath = f"{broot}/usr/lib:{broot}/lib"
+    for tool in ("gcc", "g++", "m4", "make", "pkgconf",
+                 "ar", "ranlib", "strip", "ld", "as"):
+        script = wrappers / tool
+        script.write_text(
+            f"#!/bin/sh\nexec {loader} --library-path {libpath} "
+            f"{broot}/usr/bin/{tool} \"$@\"\n")
+        os.chmod(script, 0o755)
+    for tool in ("autom4te", "autoconf", "autoheader",
+                 "aclocal", "automake", "libtoolize"):
+        script = wrappers / tool
+        script.write_text(
+            f"#!/bin/sh\nexec perl {broot}/usr/bin/{tool} \"$@\"\n")
+        os.chmod(script, 0o755)
+    gcc_libexec = next(
+        (broot / "usr/libexec/gcc/x86_64-alpine-linux-musl").iterdir())
+    for tool in ("cc1", "cc1plus", "collect2", "lto-wrapper", "lto1"):
+        real = gcc_libexec / (tool + ".real")
+        (gcc_libexec / tool).rename(real)
+        script = gcc_libexec / tool
+        script.write_text(
+            f"#!/bin/sh\nexec {loader} --library-path {libpath} "
+            f"{real} \"$@\"\n")
+        os.chmod(script, 0o755)
+    # autom4te.cfg with build-root paths.
+    cfg = (broot / "usr/share/autoconf/autom4te.cfg").read_text()
+    cfg_path = BUILD / "autom4te-local.cfg"
+    cfg_path.write_text(cfg.replace("/usr/share/autoconf",
+                                    f"{broot}/usr/share/autoconf"))
+    # --- Source tree (vs/ holds Windows-bundled libraries).
+    src = BUILD / "dosbox-src"
+    if src.exists():
+        shutil.rmtree(src)
+    src.mkdir(parents=True)
+    with tarfile.open(tarball) as tar:
+        for member in tar.getmembers():
+            parts = Path(member.name).parts
+            # vs/ is Windows-bundled libraries, except the SDL
+            # cdrom compat headers the Linux build includes.
+            if len(parts) < 2 or (parts[1] == "vs" and
+                                  (len(parts) < 3 or
+                                   parts[2] not in ("sdl", "sdlnet", "zlib"))):
+                continue
+            member.name = str(Path(*parts[1:]))
+            if ".." in Path(member.name).parts:
+                raise SystemExit(f"unsafe path in dosbox-x tarball: {member.name}")
+            tar.extract(member, src)
+    env = dict(os.environ)
+    env["PATH"] = f"{wrappers}:{env['PATH']}"
+    env.update({
+        "autom4te_perllibdir": f"{broot}/usr/share/autoconf",
+        "AC_MACRODIR": f"{broot}/usr/share/autoconf",
+        "trailer_m4": f"{broot}/usr/share/autoconf/autoconf/trailer.m4",
+        "AUTOM4TE_CFG": str(cfg_path),
+        "PERL5LIB": f"{broot}/usr/share/automake-1.18",
+        "AUTOMAKE_LIBDIR": f"{broot}/usr/share/automake-1.18",
+        "M4": str(wrappers / "m4"),
+        "AUTOM4TE": str(wrappers / "autom4te"),
+        "AUTOCONF": str(wrappers / "autoconf"),
+        "PKG_CONFIG": str(wrappers / "pkgconf"),
+        "PKG_CONFIG_PATH": f"{broot}/usr/lib/pkgconfig:{broot}/usr/share/pkgconfig",
+        "PKG_CONFIG_SYSROOT_DIR": str(broot),
+        "CC": f"{wrappers}/gcc --sysroot={broot} -B{wrappers}/",
+        "CXX": f"{wrappers}/g++ --sysroot={broot} -B{wrappers}/",
+        # -include fcntl.h: dos_programs.cpp uses fcntl/F_GETFD
+        # without including it (glibc leaks it via other headers,
+        # musl does not).
+        "CPPFLAGS": f"-I{broot}/usr/include -include fcntl.h",
+        "LDFLAGS": f"-L{broot}/usr/lib -Wl,-rpath-link,{broot}/usr/lib",
+    })
+
+    def run(argv: list[str]) -> None:
+        print(f"  dosbox-x: {' '.join(argv[:3])} ...")
+        proc = subprocess.run(argv, cwd=src, env=env,
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            tail = "\n".join(
+                (proc.stdout + proc.stderr).splitlines()[-40:])
+            raise SystemExit(
+                f"dosbox-x build failed ({' '.join(argv)}):\n{tail}")
+
+    run([str(wrappers / "aclocal"),
+         f"--system-acdir={broot}/usr/share/aclocal",
+         f"--automake-acdir={broot}/usr/share/aclocal-1.18"])
+    run([str(wrappers / "autoheader")])
+    run([str(wrappers / "automake"),
+         "--include-deps", "--add-missing", "--copy"])
+    run([str(wrappers / "autoconf")])
+    run(["./configure", "--host=x86_64-alpine-linux-musl",
+         "--enable-sdl2", "--disable-sdl2test", "--disable-alsatest",
+         "--disable-opengl", "--disable-freetype",
+         "--disable-libslirp", "--disable-libfluidsynth",
+         "--disable-avcodec", "--disable-sdlnet"])
+    jobs = str(os.cpu_count() or 2)
+    run(["make", "MAKE=make", f"-j{jobs}"])
+    built = src / "src/dosbox-x"
+    if not built.exists():
+        raise SystemExit("dosbox-x build produced no src/dosbox-x")
+    subprocess.run([str(wrappers / "strip"), str(built)], check=True)
+    shutil.copy2(built, cached)
+    shutil.copy2(built, dest)
+    os.chmod(dest, 0o755)
+    font = src / "contrib/fonts/FREECG98.BMP"
+    shutil.copy2(font, font_cached)
+    shutil.copy2(font, font_dest)
+    print(f"  dosbox-x {DOSBOX_X_VERSION} (pc98): "
+          f"{dest.stat().st_size:,} bytes")
+
+
 def prune_rootfs() -> None:
     """Drop everything QEMU/Alpine dragged in that YadoOS never uses:
     docs, man pages, locales, other-architecture firmware, GTK/SPICE
@@ -1278,9 +1801,16 @@ def prune_rootfs() -> None:
             # host ALSA output, and USB passthrough needs usb-host.
             if "audio-alsa" in name or "hw-usb-host" in name:
                 continue
+            # SPICE console modules stay (v0.13.0). ui-opengl is
+            # mandatory: without it QEMU does not recognise
+            # -spice. (extract_spice runs after prune anyway;
+            # this keeps prune safe if the order ever changes.)
+            if any(tag in name for tag in ("hw-display-qxl", "chardev-spice",
+                                           "audio-spice", "hw-usb-redirect",
+                                           "ui-spice-core", "ui-opengl")):
+                continue
             if any(tag in name for tag in ("ui-gtk", "ui-sdl", "ui-spice", "ui-dbus",
                                            "ui-curses", "ui-egl", "ui-opengl", "audio-",
-                                           "chardev-spice",
                                            "block-rbd", "block-ssh", "block-nfs", "block-curl")):
                 if entry.is_file():
                     removed += entry.stat().st_size
@@ -1293,9 +1823,12 @@ def prune_rootfs() -> None:
     # libfreetype (via SDL2_ttf) even though it runs headless
     # (SDL dummy video + software renderer, no GL context), so
     # those stay; the DRI/LLVM stack behind them still goes.
+    # libepoxy/libgbm are dropped here but re-added afterwards
+    # by extract_spice (v0.13.0 ui-opengl DT_NEEDEDs); the
+    # Mesa/LLVM stack behind them stays out.
     drop_lib_prefixes = (
         "libLLVM", "libgallium", "libSPIRV", "libepoxy", "libgbm",
-        "libEGL", "libGLES", "libwayland", "libXfixes",
+        "libEGL", "libGLES", "libwayland", "libOSMesa",
         "libpango", "libatk", "libcairo", "libgdk", "libgtk",
         "libgstgl", "libvulkan", "libmesa", "libVkLayer",
     )
@@ -1308,11 +1841,24 @@ def prune_rootfs() -> None:
     for rel in ("usr/lib/girepository-1.0", "usr/lib/gstreamer-1.0",
                 "usr/lib/dri", "usr/share/glvnd", "usr/share/drirc.d",
                 "usr/libexec/gstreamer-1.0", "usr/share/gstreamer-1.0",
-                "usr/share/X11", "usr/lib/sasl2"):
+                "usr/lib/sasl2"):
         path = ROOTFS / rel
         if path.exists():
             removed += sum(f.stat().st_size for f in path.rglob("*") if f.is_file() and not f.is_symlink())
             shutil.rmtree(path, ignore_errors=True)
+    # usr/share/X11: keep only xkb (Xvfb compiles its keymap
+    # with xkbcomp + xkeyboard-config at startup, v0.12.0).
+    x11_share = ROOTFS / "usr/share/X11"
+    if x11_share.exists():
+        for entry in list(x11_share.iterdir()):
+            if entry.name == "xkb":
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                removed += sum(f.stat().st_size for f in entry.rglob("*") if f.is_file() and not f.is_symlink())
+                shutil.rmtree(entry, ignore_errors=True)
+            elif entry.is_file() or entry.is_symlink():
+                removed += entry.stat().st_size if entry.is_file() else 0
+                entry.unlink()
     print(f"  pruned {removed:,} bytes of unused userland")
 
 
@@ -1344,6 +1890,9 @@ def main() -> None:
     for pkg in firmware_pkgs:
         extract_apk(download_package(pkg), ROOTFS)
     extract_mame()
+    extract_cbios()
+    extract_xvfb(packages)
+    build_dosbox_x(packages, provides)
     decompress_firmware()
     # Init calls these exact paths; fail loudly if Alpine moves them.
     for tool in ("usr/bin/qemu-system-x86_64", "usr/bin/qemu-img",
@@ -1361,10 +1910,30 @@ def main() -> None:
                  "usr/share/qemu/edk2-aarch64-code.fd",
                  "usr/share/qemu/edk2-arm-vars.fd",
                  "usr/share/qemu/edk2-riscv-code.fd",
-                 "usr/share/qemu/edk2-riscv-vars.fd"):
+                 "usr/share/qemu/edk2-riscv-vars.fd",
+                 # v0.12.0: Secure Boot/TPM + retro guests.
+                 "usr/share/qemu/edk2-x86_64-secure-code.fd",
+                 "usr/bin/swtpm", "usr/bin/x11vnc", "usr/bin/Xvfb",
+                 "usr/bin/dosbox-x",
+                 "usr/share/yadoos/dosbox-x/FREECG98.BMP",
+                 "usr/share/yadoos/cbios/cbios_main_msx2_jp.rom",
+                 "usr/share/yadoos/cbios/cbios_sub.rom",
+                 "usr/share/yadoos/cbios/cbios_disk.rom",
+                 "usr/share/yadoos/cbios/cbios.txt"):
         if not (ROOTFS / tool).exists():
             raise SystemExit(f"required tool missing after extract: {tool}")
     prune_rootfs()
+    # v0.13.0 SPICE: extract-only .so set + spice-html5 client.
+    # After prune, so libepoxy/libgbm/ui-opengl survive (prune
+    # drops the graphics stack they came from).
+    extract_spice(packages)
+    extract_spice_html5()
+    # v0.13.0 btrfs pools: mkfs.btrfs + btrfs must be present
+    # (pool.rs find_program searches the sbin/bin dirs).
+    for tool in ("mkfs.btrfs", "btrfs"):
+        if not any((ROOTFS / d / tool).exists()
+                   for d in ("usr/sbin", "sbin", "usr/bin", "bin")):
+            raise SystemExit(f"btrfs tool missing after extract: {tool}")
     # MAME DT_NEEDED libs must survive pruning (v0.11.0).
     for lib in ("usr/bin/mame", "usr/lib/libSDL2-2.0.so.0",
                 "usr/lib/libSDL2_ttf-2.0.so.0", "usr/lib/libGL.so.1",
@@ -1376,6 +1945,26 @@ def main() -> None:
                 "usr/lib/libasound.so.2"):
         if not (ROOTFS / lib).exists():
             raise SystemExit(f"MAME runtime missing after prune: {lib}")
+    # v0.12.0 runtime libs must survive pruning (swtpm/x11vnc/
+    # Xvfb/dosbox-x DT_NEEDED; libXfixes was pruned before
+    # x11vnc needed it).
+    for lib in ("usr/bin/swtpm", "usr/bin/x11vnc", "usr/bin/Xvfb",
+                "usr/bin/dosbox-x",
+                "usr/lib/libtpms.so.0",
+                "usr/lib/swtpm/libswtpm_libtpms.so.0", "usr/lib/libjson-glib-1.0.so.0",
+                "usr/lib/libseccomp.so.2", "usr/lib/libtasn1.so.6",
+                "usr/lib/libvncserver.so.1", "usr/lib/libvncclient.so.1",
+                "usr/lib/libXdamage.so.1", "usr/lib/libXext.so.6",
+                "usr/lib/libXcursor.so.1", "usr/lib/libXss.so.1",
+                "usr/lib/libXfixes.so.3", "usr/lib/libXinerama.so.1",
+                "usr/lib/libXrandr.so.2", "usr/lib/libXtst.so.6",
+                "usr/lib/libXau.so.6", "usr/lib/libXdmcp.so.6",
+                "usr/lib/libXfont2.so.2", "usr/lib/libnettle.so.8",
+                "usr/lib/libpng16.so.16", "usr/lib/libz.so.1",
+                "usr/share/qemu/edk2-x86_64-secure-code.fd",
+                "usr/share/X11/xkb/rules/evdev"):
+        if not (ROOTFS / lib).exists():
+            raise SystemExit(f"v0.12.0 runtime missing after prune: {lib}")
     # Firmware the guest presets reference must survive pruning
     # (v0.9.0: edk2-riscv was pruned in v0.8.0, leaving riscv64
     # with OpenSBI only and no bootable payload).
@@ -1397,6 +1986,10 @@ def main() -> None:
         if not (ROOTFS / required).exists():
             raise SystemExit(f"required guest firmware missing after prune: {required}")
     # No shell in YadoOS: drop anything a package dragged in.
+    # (/bin/sh is re-created in the assembly step as a symlink
+    # to our init binary, whose argv0 dispatch runs a minimal
+    # `sh -c` exec stand-in for Xvfb's xkbcomp popen; see
+    # src/minish.rs.)
     for shell in ("bin/sh", "bin/ash", "bin/busybox"):
         p = ROOTFS / shell
         if p.exists() or p.is_symlink():
@@ -1409,7 +2002,13 @@ def main() -> None:
     for required in ("igb", "igc", "ixgbe", "i40e", "ice", "r8169",
                      "tg3", "bnx2", "bnx2x", "bnxt_en", "mlx4_en",
                      "mlx5_core", "atlantic", "cxgb4", "qlcnic", "qede",
-                     "ena", "vfio_pci"):
+                     "ena", "vfio_pci",
+                     # v0.12.0 per-VM firewall bridge hooks.
+                     "nft_meta_bridge", "nf_conntrack_bridge",
+                     "nft_reject_bridge",
+                     # v0.13.0 btrfs pools + dependency closure.
+                     "btrfs", "raid6_pq", "xor", "zstd",
+                     "crc32c_cryptoapi", "libblake2b"):
         if required not in module_names:
             raise SystemExit(f"required NIC/VFIO module missing: {required}")
     print(f"  modules: {len(module_names)} bundled")
@@ -1419,6 +2018,16 @@ def main() -> None:
     binary = build_rust_binary()
     shutil.copy2(binary, ROOTFS / "init")
     os.chmod(ROOTFS / "init", 0o755)
+    # /bin/sh -> /init (minimal popen stand-in, src/minish.rs)
+    # and the compiled-keymap directory Xvfb's xkbcomp writes
+    # to; without either, Xvfb dies at startup and the PC-98
+    # DOSBox-X guest cannot init SDL X11.
+    (ROOTFS / "bin").mkdir(exist_ok=True)
+    sh_link = ROOTFS / "bin/sh"
+    if sh_link.exists() or sh_link.is_symlink():
+        sh_link.unlink()
+    sh_link.symlink_to("/init")
+    (ROOTFS / "var/lib/xkb").mkdir(parents=True, exist_ok=True)
     (ROOTFS / "etc").mkdir(exist_ok=True)
     (ROOTFS / "etc/hostname").write_text("yadoos\n")
     (ROOTFS / "etc/hosts").write_text("127.0.0.1 localhost yadoos\n::1 localhost\n")

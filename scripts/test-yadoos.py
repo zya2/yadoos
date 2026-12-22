@@ -288,11 +288,11 @@ def inject_test_pin(disk, entry_name="yadoos-a.conf"):
 
 
 def main():
-    image = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/yadoos-v0.11.0.img"
+    image = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/yadoos-v0.13.0.img"
     update_zip = (
         Path(sys.argv[2])
         if len(sys.argv) > 2
-        else ROOT.parent / "yadoos-v0.11.0-update.zip"
+        else ROOT.parent / "yadoos-v0.13.0-update.zip"
     )
     if not image.exists():
         raise SystemExit(f"image not found: {image}")
@@ -466,7 +466,7 @@ def main():
         check("PIN login works", login())
         st = api()
         check("api status: version/slot/accel",
-              bool(st) and st["version"] == "0.11.0" and st["slot"] == "a" and st["accel"] in ("tcg", "kvm"),
+              bool(st) and st["version"] == "0.13.0" and st["slot"] == "a" and st["accel"] in ("tcg", "kvm"),
               json.dumps(st)[:200] if st else "no api")
         status, _h, html = client.get("/")
         check("dashboard shows VM list", status == 200 and "仮想マシン" in html)
@@ -1874,7 +1874,8 @@ def main():
               bool(wait_pixel(510, 207, title_rgb)),
               f"pixel={pixel(510, 207)}")
         # Double-click the Storage desktop icon (index 5), then close
-        # its window with the X button (rect 300,100,780,540).
+        # its window with the X button (v0.13.0 larger default
+        # rect, title bar around y=77, X at x=1058).
         mouse_move(62, 406)
         for _ in range(2):
             qmp_cmd({"execute": "input-send-event", "arguments": {"events": [
@@ -1884,12 +1885,12 @@ def main():
                 {"type": "btn", "data": {"button": "left", "down": False}}]}})
             time.sleep(0.12)
         check("double-click desktop icon opens Storage",
-              bool(wait_pixel(600, 117, title_rgb)),
-              f"pixel={pixel(600, 117)}")
-        click(1058, 117)
+              bool(wait_pixel(600, 77, title_rgb)),
+              f"pixel={pixel(600, 77)}")
+        click(1058, 77)
         check("close Storage window",
-              bool(wait_pixel_not(600, 117, title_rgb)),
-              f"pixel={pixel(600, 117)}")
+              bool(wait_pixel_not(600, 77, title_rgb)),
+              f"pixel={pixel(600, 77)}")
 
         print("[11] console settings editor + create + start-menu shutdown", flush=True)
         # Open VM 101 settings via the VM window's settings

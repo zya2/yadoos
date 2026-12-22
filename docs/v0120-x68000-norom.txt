@@ -1,0 +1,1 @@
+X68000のシステムROMが未設定です。X68000のROMセットzip（cgrom.dat＋iplromxv.dat、またはcgrom.dat＋iplrom.dat）をアップロードしてください。IPL-ROMはシャープ無償公開版が使えますが、CG-ROMは著作権物のため同梱していません
