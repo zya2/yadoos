@@ -31,7 +31,7 @@ Client, check, csrf_of, find_qemu, flash_of, wait_for = (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 
 
 def xorriso_cmd():

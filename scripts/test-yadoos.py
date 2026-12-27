@@ -288,11 +288,11 @@ def inject_test_pin(disk, entry_name="yadoos-a.conf"):
 
 
 def main():
-    image = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/yadoos-v0.13.0.img"
+    image = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/yadoos-v0.13.1.img"
     update_zip = (
         Path(sys.argv[2])
         if len(sys.argv) > 2
-        else ROOT.parent / "yadoos-v0.13.0-update.zip"
+        else ROOT.parent / "yadoos-v0.13.1-update.zip"
     )
     if not image.exists():
         raise SystemExit(f"image not found: {image}")
@@ -466,7 +466,7 @@ def main():
         check("PIN login works", login())
         st = api()
         check("api status: version/slot/accel",
-              bool(st) and st["version"] == "0.13.0" and st["slot"] == "a" and st["accel"] in ("tcg", "kvm"),
+              bool(st) and st["version"] == "0.13.1" and st["slot"] == "a" and st["accel"] in ("tcg", "kvm"),
               json.dumps(st)[:200] if st else "no api")
         status, _h, html = client.get("/")
         check("dashboard shows VM list", status == 200 and "仮想マシン" in html)

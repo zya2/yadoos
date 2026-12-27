@@ -1,5 +1,9 @@
-//! Console GUI: a desktop with a window system, drawn directly on
-//! /dev/fb0. Calm enterprise palette (dark slate desktop/taskbar,
+//! Console GUI: a desktop with a window system, drawn on the
+//! host display. v0.13.1: DRM/KMS dumb-buffer double buffering
+//! with page flip (VSync) when /dev/dri/card* works -- the
+//! firmware framebuffer is simpledrm on UEFI, so this is the
+//! normal path -- and the old /dev/fb0 direct-write path as an
+//! automatic fallback (YADOOS_GUI_FB=1 forces it). Calm enterprise palette (dark slate desktop/taskbar,
 //! light window bodies, restrained blue accent) in the spirit of
 //! hypervisor host clients - no third-party trademarks or assets.
 //! Apps: host summary, VM list, VM settings editor, guest console,
@@ -105,8 +109,10 @@ const CURSOR_SHAPE: [&str; 16] = [
 
 // ---------------------------------------------------------- framebuffer ----
 
-struct Fb {
-    _file: std::fs::File,
+/// One writable scanout surface: the fbdev framebuffer, or one
+/// DRM dumb buffer. Same blit/diff/cursor code serves both.
+struct Surface {
+    _file: Option<std::fs::File>,
     ptr: *mut u8,
     map_len: usize,
     w: usize,
@@ -124,10 +130,10 @@ struct Fb {
 }
 
 // The GUI thread owns the Fb exclusively; raw pointer never leaves it.
-unsafe impl Send for Fb {}
+unsafe impl Send for Surface {}
 
-impl Fb {
-    fn open() -> io::Result<Fb> {
+impl Surface {
+    fn open_fb() -> io::Result<Surface> {
         // The fb device may appear a moment after module autoload.
         let deadline = Instant::now() + Duration::from_secs(8);
         let file = loop {
@@ -197,8 +203,8 @@ impl Fb {
         println!(
             "[gui] framebuffer /dev/fb0: {w}x{h} {bpp}bpp stride {stride}              ui-scale {scale:.2} logical {lw}x{lh}"
         );
-        Ok(Fb {
-            _file: file,
+        Ok(Surface {
+            _file: Some(file),
             ptr: ptr as *mut u8,
             map_len,
             w,
@@ -276,10 +282,14 @@ impl Fb {
             *prev = vec![u32::MAX; canvas.px.len()];
         }
         let mut changed = 0usize;
+        // Changed row spans, for prev sync: copying the whole
+        // rect back into prev cost a full-rect memcpy even when
+        // only a clock digit moved.
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new(); // y, x0, x1
         // Coalesce consecutive changed rows with similar spans
         // into one blit_rect call.
         let mut run: Option<(usize, usize, usize, usize)> = None; // y0,y1,x0,x1
-        let mut flush = |fb: &mut Fb, run: &mut Option<(usize, usize, usize, usize)>| {
+        let mut flush = |fb: &mut Surface, run: &mut Option<(usize, usize, usize, usize)>| {
             if let Some((ry0, ry1, rx0, rx1)) = run.take() {
                 // Scaled blits sample a 2x2 logical footprint, so
                 // framebuffer pixels just outside the changed
@@ -312,6 +322,7 @@ impl Fb {
                     .position(|(a, b)| a != b)
                     .unwrap();
             changed += last - first;
+            spans.push((yy, x0 + first, x0 + last));
             match &mut run {
                 Some(r) if r.1 == yy => {
                     r.1 = yy + 1;
@@ -325,9 +336,9 @@ impl Fb {
             }
         }
         flush(self, &mut run);
-        for yy in y0..y1 {
-            prev[yy * canvas.w + x0..yy * canvas.w + x1]
-                .copy_from_slice(&canvas.px[yy * canvas.w + x0..yy * canvas.w + x1]);
+        for (yy, sx0, sx1) in spans {
+            prev[yy * canvas.w + sx0..yy * canvas.w + sx1]
+                .copy_from_slice(&canvas.px[yy * canvas.w + sx0..yy * canvas.w + sx1]);
         }
         changed
     }
@@ -502,7 +513,7 @@ impl Fb {
     }
 }
 
-impl Drop for Fb {
+impl Drop for Surface {
     fn drop(&mut self) {
         unsafe { munmap(self.ptr as *mut c_void, self.map_len) };
     }
@@ -531,11 +542,956 @@ impl CursorState {
         self.presented = true;
     }
 
-    fn sync(&mut self, fb: &mut Fb, canvas: &Canvas, want: Option<(i32, i32)>) {
+    fn sync(&mut self, display: &mut Display, canvas: &Canvas, want: Option<(i32, i32)>) {
         if self.presented || want != self.drawn {
-            fb.update_cursor(canvas, self.drawn, want, 1.0);
+            display.update_cursor(canvas, self.drawn, want);
             self.drawn = want;
             self.presented = false;
+        }
+    }
+}
+
+// ------------------------------------------------------------- display ----
+//
+// v0.13.1 display backend. The scene canvas is presented either
+// through DRM/KMS (dumb-buffer double buffering + page flip at
+// VSync, hardware cursor when the driver offers one) or, when
+// DRM is unavailable/unusable, the original /dev/fb0 direct
+// write. On UEFI the firmware framebuffer *is* simpledrm, so
+// /dev/dri/card0 normally exists and the flip path is the
+// common one; BIOS/efifb-only boots keep the fb path. The
+// active backend is shown next to draw ms/fps and logged, so a
+// fallback is never silent. YADOOS_GUI_FB=1 forces fb (recovery
+// hatch if a driver misbehaves).
+//
+// Atomic commits with FB_DAMAGE_CLIPS are used when available:
+// on simpledrm (the UEFI firmware framebuffer) a flip is a CPU
+// blit into the GOP aperture with no vblank, and a legacy page
+// flip copies the whole frame every present, while damage
+// clips copy only the changed rect (preserving the dirty-rect
+// economy). Legacy page flip is the fallback when atomic or
+// the damage property is unavailable. Struct layouts / ioctl
+// numbers verified against the kernel UAPI headers.
+
+const DRM_IOCTL_SET_MASTER: u64 = 0x641e;
+const DRM_IOCTL_DROP_MASTER: u64 = 0x641f;
+const DRM_IOCTL_GET_CAP: u64 = 0xc010_640c;
+const DRM_IOCTL_MODE_GETRESOURCES: u64 = 0xc040_64a0;
+const DRM_IOCTL_MODE_GETCRTC: u64 = 0xc068_64a1;
+const DRM_IOCTL_MODE_SETCRTC: u64 = 0xc068_64a2;
+const DRM_IOCTL_MODE_CURSOR: u64 = 0xc01c_64a3;
+const DRM_IOCTL_MODE_GETENCODER: u64 = 0xc014_64a6;
+const DRM_IOCTL_MODE_GETCONNECTOR: u64 = 0xc050_64a7;
+const DRM_IOCTL_MODE_RMFB: u64 = 0xc004_64af;
+const DRM_IOCTL_MODE_PAGE_FLIP: u64 = 0xc018_64b0;
+const DRM_IOCTL_MODE_CREATE_DUMB: u64 = 0xc020_64b2;
+const DRM_IOCTL_MODE_MAP_DUMB: u64 = 0xc010_64b3;
+const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = 0xc004_64b4;
+const DRM_IOCTL_MODE_ADDFB2: u64 = 0xc068_64b8;
+const DRM_IOCTL_SET_CLIENT_CAP: u64 = 0x4010_640d;
+const DRM_IOCTL_MODE_GETPLANERESOURCES: u64 = 0xc010_64b5;
+const DRM_IOCTL_MODE_GETPLANE: u64 = 0xc020_64b6;
+const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u64 = 0xc020_64b9;
+const DRM_IOCTL_MODE_GETPROPERTY: u64 = 0xc040_64aa;
+const DRM_IOCTL_MODE_ATOMIC: u64 = 0xc038_64bc;
+const DRM_IOCTL_MODE_CREATEPROPBLOB: u64 = 0xc010_64bd;
+const DRM_IOCTL_MODE_DESTROYPROPBLOB: u64 = 0xc004_64be;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+const DRM_CAP_DUMB_BUFFER: u64 = 1;
+const DRM_CAP_CURSOR_WIDTH: u64 = 8;
+const DRM_CAP_CURSOR_HEIGHT: u64 = 9;
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
+
+fn drm_ioctl(fd: c_int, request: u64, arg: *mut u8) -> io::Result<()> {
+    // Explicit pointer argument: the variadic form with a
+    // missing/extra argument is what broke the KVM probe in
+    // v0.5.7; never call ioctl without its argument.
+    let rc = unsafe { ioctl(fd, request, arg) };
+    if rc < 0 {
+        Err(errno())
+    } else {
+        Ok(())
+    }
+}
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+}
+fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+}
+fn get_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
+}
+fn get_u64(buf: &[u8], off: usize) -> u64 {
+    u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+struct DrmBuffer {
+    surface: Surface,
+    handle: u32,
+    fb_id: u32,
+}
+
+struct DrmDisplay {
+    file: std::fs::File,
+    crtc_id: u32,
+    connector_id: u32,
+    mode: [u8; 68], // drm_mode_modeinfo, kept verbatim for SETCRTC
+    buffers: [DrmBuffer; 2],
+    /// Index of the buffer currently scanned out.
+    front: usize,
+    /// A page flip was queued and its event not yet consumed.
+    flip_pending: bool,
+    /// Page flip failed at runtime: write straight into the
+    /// front buffer (tearing, like fb) rather than going dark.
+    flip_broken: bool,
+    /// Hardware cursor buffer (handle, w, h) when SET_CURSOR
+    /// worked; None = software cursor on the front buffer.
+    hw_cursor: Option<(u32, u32, u32)>,
+    hw_cursor_shown: bool,
+    /// Original CRTC state for restore on drop.
+    saved: Option<([u8; 104], u32)>, // drm_mode_crtc, fb_id
+    /// Atomic damage-clip flip state (plane + property ids),
+    /// discovered by name at open; None = legacy page flip.
+    atomic: Option<(u32, u32, Option<u32>)>, // plane, FB_ID prop, FB_DAMAGE_CLIPS prop
+    label: String,
+}
+
+impl DrmDisplay {
+    fn fd(&self) -> c_int {
+        self.file.as_raw_fd()
+    }
+
+    fn open(prefer: Option<(u32, u32)>) -> io::Result<DrmDisplay> {
+        let mut last_err: Option<io::Error> = None;
+        for n in 0..4 {
+            let path = format!("/dev/dri/card{n}");
+            match Self::open_card(&path, prefer) {
+                Ok(d) => return Ok(d),
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        println!("[gui] DRM {path} unusable: {e}");
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no /dev/dri/card*")))
+    }
+
+    fn open_card(path: &str, prefer: Option<(u32, u32)>) -> io::Result<DrmDisplay> {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let fd = file.as_raw_fd();
+        // Become DRM master. Without it modeset ioctls fail;
+        // fbcon normally drops master on VT switch, and we are
+        // PID 1's GUI on the only VT, but ask explicitly.
+        let _ = drm_ioctl(fd, DRM_IOCTL_SET_MASTER, std::ptr::null_mut());
+        // Atomic client cap (implies universal planes); failure
+        // just means legacy page flip later.
+        let mut ccap = [0u8; 16];
+        put_u64(&mut ccap, 0, DRM_CLIENT_CAP_ATOMIC);
+        put_u64(&mut ccap, 8, 1);
+        let _ = drm_ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, ccap.as_mut_ptr());
+        // Dumb buffers are the whole point; refuse without.
+        let mut cap = [0u8; 16];
+        put_u64(&mut cap, 0, DRM_CAP_DUMB_BUFFER);
+        drm_ioctl(fd, DRM_IOCTL_GET_CAP, cap.as_mut_ptr())?;
+        if get_u64(&cap, 8) == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "no dumb buffer support"));
+        }
+        // Resources: counts first, then id arrays.
+        let mut res = [0u8; 64];
+        drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res.as_mut_ptr())?;
+        let (n_crtc, n_conn, n_enc) = (
+            get_u32(&res, 36) as usize,
+            get_u32(&res, 40) as usize,
+            get_u32(&res, 44) as usize,
+        );
+        if n_crtc == 0 || n_conn == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "no CRTC/connector"));
+        }
+        let mut crtcs = vec![0u32; n_crtc];
+        let mut conns = vec![0u32; n_conn];
+        let mut encs = vec![0u32; n_enc];
+        put_u64(&mut res, 8, crtcs.as_mut_ptr() as u64);
+        put_u64(&mut res, 16, conns.as_mut_ptr() as u64);
+        put_u64(&mut res, 24, encs.as_mut_ptr() as u64);
+        drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res.as_mut_ptr())?;
+
+        // Pick a connected connector + mode. Prefer the mode
+        // matching the firmware framebuffer size (what the user
+        // already sees; avoids a surprise resolution/layout
+        // change on 4K panels), else the connector's first
+        // (preferred) mode.
+        let mut chosen: Option<(u32, u32, [u8; 68])> = None; // connector, encoder, mode
+        let mut fallback: Option<(u32, u32, [u8; 68])> = None;
+        for &conn_id in &conns {
+            let mut conn = [0u8; 80];
+            put_u32(&mut conn, 48, conn_id);
+            // count_modes=1 with a scratch mode: learns counts
+            // without force-probing (count_modes=0 would reprobe).
+            let mut scratch = [0u8; 68];
+            put_u64(&mut conn, 8, scratch.as_mut_ptr() as u64);
+            put_u32(&mut conn, 32, 1);
+            if drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, conn.as_mut_ptr()).is_err() {
+                continue;
+            }
+            let n_modes = get_u32(&conn, 32) as usize;
+            let n_encs = get_u32(&conn, 40) as usize;
+            let encoder_id = get_u32(&conn, 44);
+            let connection = get_u32(&conn, 60);
+            if n_modes == 0 || connection != 1 {
+                continue; // not connected (1 = DRM_MODE_CONNECTED)
+            }
+            let mut modes = vec![[0u8; 68]; n_modes.min(64)];
+            let mut enc_list = vec![0u32; n_encs.min(16)];
+            let mut conn2 = [0u8; 80];
+            put_u64(&mut conn2, 0, enc_list.as_mut_ptr() as u64);
+            put_u64(&mut conn2, 8, modes.as_mut_ptr() as u64);
+            put_u32(&mut conn2, 32, modes.len() as u32);
+            put_u32(&mut conn2, 40, enc_list.len() as u32);
+            put_u32(&mut conn2, 48, conn_id);
+            if drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, conn2.as_mut_ptr()).is_err() {
+                continue;
+            }
+            let got_modes = (get_u32(&conn2, 32) as usize).min(modes.len());
+            let enc = if encoder_id != 0 {
+                encoder_id
+            } else {
+                enc_list.first().copied().unwrap_or(0)
+            };
+            if enc == 0 || got_modes == 0 {
+                continue;
+            }
+            for mode in &modes[..got_modes] {
+                let (mw, mh) = (
+                    u16::from_ne_bytes(mode[4..6].try_into().unwrap()) as u32,
+                    u16::from_ne_bytes(mode[14..16].try_into().unwrap()) as u32,
+                );
+                if mw < 640 || mh < 480 {
+                    continue;
+                }
+                if fallback.is_none() {
+                    fallback = Some((conn_id, enc, *mode));
+                }
+                if prefer == Some((mw, mh)) {
+                    chosen = Some((conn_id, enc, *mode));
+                    break;
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        let (connector_id, encoder_id, mode) = chosen.or(fallback).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "no connected connector with a usable mode")
+        })?;
+        let mode_w = u16::from_ne_bytes(mode[4..6].try_into().unwrap()) as usize;
+        let mode_h = u16::from_ne_bytes(mode[14..16].try_into().unwrap()) as usize;
+
+        // Encoder -> CRTC (possible_crtcs mask if not yet bound).
+        let mut enc = [0u8; 20];
+        put_u32(&mut enc, 0, encoder_id);
+        drm_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, enc.as_mut_ptr())?;
+        let mut crtc_id = get_u32(&enc, 8);
+        if crtc_id == 0 {
+            let possible = get_u32(&enc, 12);
+            for (i, &id) in crtcs.iter().enumerate() {
+                if possible & (1 << i) != 0 {
+                    crtc_id = id;
+                    break;
+                }
+            }
+        }
+        if crtc_id == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "encoder has no CRTC"));
+        }
+        // Save current CRTC for restore.
+        let mut saved_crtc = [0u8; 104];
+        put_u32(&mut saved_crtc, 12, crtc_id);
+        let saved = if drm_ioctl(fd, DRM_IOCTL_MODE_GETCRTC, saved_crtc.as_mut_ptr()).is_ok()
+            && get_u32(&saved_crtc, 32) != 0
+        {
+            Some((saved_crtc, get_u32(&saved_crtc, 16)))
+        } else {
+            None
+        };
+
+        let scale = ui_scale(mode_w as i32, mode_h as i32);
+        let mk_buffer = |fd: c_int| -> io::Result<DrmBuffer> {
+            let mut dumb = [0u8; 32];
+            put_u32(&mut dumb, 0, mode_h as u32);
+            put_u32(&mut dumb, 4, mode_w as u32);
+            put_u32(&mut dumb, 8, 32); // bpp
+            drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, dumb.as_mut_ptr())?;
+            let handle = get_u32(&dumb, 16);
+            let pitch = get_u32(&dumb, 20) as usize;
+            let size = get_u64(&dumb, 24) as usize;
+            let mut fb2 = [0u8; 104];
+            put_u32(&mut fb2, 4, mode_w as u32);
+            put_u32(&mut fb2, 8, mode_h as u32);
+            put_u32(&mut fb2, 12, DRM_FORMAT_XRGB8888);
+            put_u32(&mut fb2, 20, handle);
+            put_u32(&mut fb2, 36, pitch as u32);
+            if let Err(e) = drm_ioctl(fd, DRM_IOCTL_MODE_ADDFB2, fb2.as_mut_ptr()) {
+                let mut destroy = [0u8; 4];
+                put_u32(&mut destroy, 0, handle);
+                let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, destroy.as_mut_ptr());
+                return Err(e);
+            }
+            let fb_id = get_u32(&fb2, 0);
+            let mut map = [0u8; 16];
+            put_u32(&mut map, 0, handle);
+            drm_ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, map.as_mut_ptr())?;
+            let offset = get_u64(&map, 8) as i64;
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    0x1 | 0x2,
+                    0x01,
+                    fd,
+                    offset,
+                )
+            };
+            if ptr as isize == -1 || ptr.is_null() {
+                return Err(errno());
+            }
+            Ok(DrmBuffer {
+                surface: Surface {
+                    _file: None,
+                    ptr: ptr as *mut u8,
+                    map_len: size,
+                    w: mode_w,
+                    h: mode_h,
+                    stride: pitch,
+                    bpp: 32,
+                    red: (16, 8),
+                    green: (8, 8),
+                    blue: (0, 8),
+                    scale,
+                },
+                handle,
+                fb_id,
+            })
+        };
+        let buf0 = mk_buffer(fd)?;
+        let buf1 = match mk_buffer(fd) {
+            Ok(b) => b,
+            Err(e) => {
+                Self::destroy_buffer(fd, &buf0);
+                return Err(e);
+            }
+        };
+        // Modeset buffer 0 onto the connector.
+        let mut setcrtc = [0u8; 104];
+        let mut conn_list = [connector_id];
+        put_u64(&mut setcrtc, 0, conn_list.as_mut_ptr() as u64);
+        put_u32(&mut setcrtc, 8, 1);
+        put_u32(&mut setcrtc, 12, crtc_id);
+        put_u32(&mut setcrtc, 16, buf0.fb_id);
+        put_u32(&mut setcrtc, 32, 1); // mode_valid
+        setcrtc[36..104].copy_from_slice(&mode);
+        if let Err(e) = drm_ioctl(fd, DRM_IOCTL_MODE_SETCRTC, setcrtc.as_mut_ptr()) {
+            Self::destroy_buffer(fd, &buf0);
+            Self::destroy_buffer(fd, &buf1);
+            return Err(e);
+        }
+        // Atomic damage-clip discovery (primary plane for this
+        // CRTC + FB_ID / FB_DAMAGE_CLIPS property ids by name).
+        let crtc_index = crtcs.iter().position(|&id| id == crtc_id).unwrap_or(0);
+        let atomic = Self::discover_atomic(fd, crtc_index);
+        // Hardware cursor: query size, create ARGB dumb, draw
+        // the arrow scaled, SET_CURSOR. Any failure leaves the
+        // software cursor; never fatal.
+        let hw_cursor = Self::setup_hw_cursor(fd, crtc_id, scale);
+        let (lw, lh) = logical_size(mode_w as i32, mode_h as i32);
+        let label = format!(
+            "DRM/KMS page-flip{}{}",
+            if atomic.is_some() { " (damage)" } else { "" },
+            if hw_cursor.is_some() { " + HWカーソル" } else { "" }
+        );
+        println!(
+            "[gui] display {path}: {mode_w}x{mode_h} {label} ui-scale {scale:.2} logical {lw}x{lh}"
+        );
+        Ok(DrmDisplay {
+            file,
+            crtc_id,
+            connector_id,
+            mode,
+            buffers: [buf0, buf1],
+            front: 0,
+            flip_pending: false,
+            flip_broken: false,
+            hw_cursor,
+            hw_cursor_shown: false,
+            saved,
+            atomic,
+            label,
+        })
+    }
+
+    fn prop_name(fd: c_int, prop_id: u32) -> Option<String> {
+        let mut prop = [0u8; 64];
+        put_u32(&mut prop, 16, prop_id);
+        drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, prop.as_mut_ptr()).ok()?;
+        let name = &prop[24..56];
+        let end = name.iter().position(|&b| b == 0).unwrap_or(32);
+        Some(String::from_utf8_lossy(&name[..end]).into_owned())
+    }
+
+    fn obj_props(fd: c_int, obj_id: u32, obj_type: u32) -> Vec<(u32, u64)> {
+        let mut obj = [0u8; 32];
+        put_u32(&mut obj, 20, obj_id);
+        put_u32(&mut obj, 24, obj_type);
+        if drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, obj.as_mut_ptr()).is_err() {
+            return Vec::new();
+        }
+        let n = (get_u32(&obj, 16) as usize).min(64);
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut ids = vec![0u32; n];
+        let mut vals = vec![0u64; n];
+        let mut obj2 = [0u8; 32];
+        put_u64(&mut obj2, 0, ids.as_mut_ptr() as u64);
+        put_u64(&mut obj2, 8, vals.as_mut_ptr() as u64);
+        put_u32(&mut obj2, 16, n as u32);
+        put_u32(&mut obj2, 20, obj_id);
+        put_u32(&mut obj2, 24, obj_type);
+        if drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, obj2.as_mut_ptr()).is_err() {
+            return Vec::new();
+        }
+        let got = (get_u32(&obj2, 16) as usize).min(n);
+        ids[..got].iter().copied().zip(vals[..got].iter().copied()).collect()
+    }
+
+    fn discover_atomic(fd: c_int, crtc_index: usize) -> Option<(u32, u32, Option<u32>)> {
+        let mut res = [0u8; 16];
+        drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, res.as_mut_ptr()).ok()?;
+        let n = (get_u32(&res, 8) as usize).min(64);
+        if n == 0 {
+            return None;
+        }
+        let mut planes = vec![0u32; n];
+        let mut res2 = [0u8; 16];
+        put_u64(&mut res2, 0, planes.as_mut_ptr() as u64);
+        put_u32(&mut res2, 8, n as u32);
+        drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, res2.as_mut_ptr()).ok()?;
+        for &plane_id in &planes {
+            let mut plane = [0u8; 32];
+            put_u32(&mut plane, 0, plane_id);
+            if drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, plane.as_mut_ptr()).is_err() {
+                continue;
+            }
+            let possible = get_u32(&plane, 12);
+            if possible & (1 << crtc_index) == 0 {
+                continue;
+            }
+            let props = Self::obj_props(fd, plane_id, DRM_MODE_OBJECT_PLANE);
+            let mut is_primary = false;
+            let mut fb_prop = None;
+            let mut damage_prop = None;
+            for (id, value) in props {
+                match Self::prop_name(fd, id).as_deref() {
+                    Some("type") if value == 1 => is_primary = true,
+                    Some("FB_ID") => fb_prop = Some(id),
+                    Some("FB_DAMAGE_CLIPS") => damage_prop = Some(id),
+                    _ => {}
+                }
+            }
+            if is_primary {
+                if let Some(fb) = fb_prop {
+                    return Some((plane_id, fb, damage_prop));
+                }
+            }
+        }
+        None
+    }
+
+    fn destroy_buffer(fd: c_int, buf: &DrmBuffer) {
+        let mut rmfb = [0u8; 4];
+        put_u32(&mut rmfb, 0, buf.fb_id);
+        let _ = drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, rmfb.as_mut_ptr());
+        let mut destroy = [0u8; 4];
+        put_u32(&mut destroy, 0, buf.handle);
+        let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, destroy.as_mut_ptr());
+    }
+
+    fn setup_hw_cursor(fd: c_int, crtc_id: u32, scale: f32) -> Option<(u32, u32, u32)> {
+        let cap = |which: u64| -> u64 {
+            let mut c = [0u8; 16];
+            put_u64(&mut c, 0, which);
+            if drm_ioctl(fd, DRM_IOCTL_GET_CAP, c.as_mut_ptr()).is_ok() {
+                get_u64(&c, 8)
+            } else {
+                0
+            }
+        };
+        let (mut cw, mut ch) = (cap(DRM_CAP_CURSOR_WIDTH), cap(DRM_CAP_CURSOR_HEIGHT));
+        if cw == 0 || ch == 0 || cw > 256 || ch > 256 {
+            cw = 64;
+            ch = 64;
+        }
+        let mut dumb = [0u8; 32];
+        put_u32(&mut dumb, 0, ch as u32);
+        put_u32(&mut dumb, 4, cw as u32);
+        put_u32(&mut dumb, 8, 32);
+        drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, dumb.as_mut_ptr()).ok()?;
+        let handle = get_u32(&dumb, 16);
+        let pitch = get_u32(&dumb, 20) as usize;
+        let size = get_u64(&dumb, 24) as usize;
+        let mut map = [0u8; 16];
+        put_u32(&mut map, 0, handle);
+        if drm_ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, map.as_mut_ptr()).is_err() {
+            return None;
+        }
+        let ptr = unsafe {
+            mmap(std::ptr::null_mut(), size, 0x1 | 0x2, 0x01, fd, get_u64(&map, 8) as i64)
+        };
+        if ptr as isize == -1 || ptr.is_null() {
+            return None;
+        }
+        // Draw the arrow (ARGB, transparent elsewhere) at UI scale.
+        let dw = ((CURSOR_W as f32 * scale).round() as i32).max(5).min(cw as i32);
+        let dh = ((CURSOR_H as f32 * scale).round() as i32).max(8).min(ch as i32);
+        for row in 0..dh {
+            let srow = (row * CURSOR_H / dh).min(CURSOR_H - 1) as usize;
+            for col in 0..dw {
+                let scol = (col * CURSOR_W / dw).min(CURSOR_W - 1) as usize;
+                let argb: u32 = match CURSOR_SHAPE[srow].as_bytes()[scol] {
+                    b'X' => 0xff00_0000,
+                    b'o' => 0xffff_ffff,
+                    _ => continue,
+                };
+                unsafe {
+                    std::ptr::write_unaligned(
+                        (ptr as *mut u8).add(row as usize * pitch + col as usize * 4) as *mut u32,
+                        argb,
+                    );
+                }
+            }
+        }
+        unsafe { munmap(ptr, size) };
+        // drm_mode_cursor: flags, crtc_id, x, y, width, height, handle
+        let mut cur = [0u8; 28];
+        put_u32(&mut cur, 0, 0x01); // DRM_MODE_CURSOR_BO
+        put_u32(&mut cur, 4, crtc_id);
+        put_u32(&mut cur, 16, cw as u32);
+        put_u32(&mut cur, 20, ch as u32);
+        put_u32(&mut cur, 24, handle);
+        if drm_ioctl(fd, DRM_IOCTL_MODE_CURSOR, cur.as_mut_ptr()).is_err() {
+            let mut destroy = [0u8; 4];
+            put_u32(&mut destroy, 0, handle);
+            let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, destroy.as_mut_ptr());
+            return None;
+        }
+        Some((handle, cw as u32, ch as u32))
+    }
+
+    /// Wait for the pending flip event (bounded). Returns true
+    /// when no flip is outstanding afterwards.
+    fn wait_flip(&mut self, timeout_ms: i32) -> bool {
+        if !self.flip_pending {
+            return true;
+        }
+        // poll(2) via libc FFI: struct pollfd { fd, events, revents }
+        #[repr(C)]
+        struct PollFd {
+            fd: c_int,
+            events: i16,
+            revents: i16,
+        }
+        extern "C" {
+            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+        loop {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            let mut pfd = PollFd { fd: self.fd(), events: 0x1, revents: 0 };
+            let rc = unsafe { poll(&mut pfd, 1, remain.as_millis() as i32) };
+            if rc <= 0 {
+                return false;
+            }
+            let mut buf = [0u8; 64];
+            let n = unsafe {
+                libc_read(self.fd(), buf.as_mut_ptr(), buf.len())
+            };
+            if n <= 0 {
+                return false;
+            }
+            let mut off = 0usize;
+            while off + 8 <= n as usize {
+                let ty = get_u32(&buf, off);
+                let len = get_u32(&buf, off + 4) as usize;
+                if len < 8 {
+                    break;
+                }
+                if ty == DRM_EVENT_FLIP_COMPLETE {
+                    self.flip_pending = false;
+                    return true;
+                }
+                off += len;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+
+    fn atomic_flip(
+        &mut self,
+        back: usize,
+        plane_id: u32,
+        fb_prop: u32,
+        damage_prop: Option<u32>,
+        damage: Option<Rect>,
+    ) -> bool {
+        let fd = self.fd();
+        let mut blob_id = 0u32;
+        let mut props: Vec<u32> = vec![fb_prop];
+        let mut values: Vec<u64> = vec![self.buffers[back].fb_id as u64];
+        if let (Some(dprop), Some(r)) = (damage_prop, damage) {
+            let surf = &self.buffers[back].surface;
+            let scale = surf.scale;
+            let x1 = ((r.0 as f32 * scale).floor() as i32).clamp(0, surf.w as i32);
+            let y1 = ((r.1 as f32 * scale).floor() as i32).clamp(0, surf.h as i32);
+            let x2 = (((r.0 + r.2) as f32 * scale).ceil() as i32).clamp(0, surf.w as i32);
+            let y2 = (((r.1 + r.3) as f32 * scale).ceil() as i32).clamp(0, surf.h as i32);
+            if x2 > x1 && y2 > y1 {
+                let mut rect = [0u8; 16];
+                put_u32(&mut rect, 0, x1 as u32);
+                put_u32(&mut rect, 4, y1 as u32);
+                put_u32(&mut rect, 8, x2 as u32);
+                put_u32(&mut rect, 12, y2 as u32);
+                let mut blob = [0u8; 16];
+                put_u64(&mut blob, 0, rect.as_mut_ptr() as u64);
+                put_u32(&mut blob, 8, 16);
+                if drm_ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, blob.as_mut_ptr()).is_ok() {
+                    blob_id = get_u32(&blob, 12);
+                    props.push(dprop);
+                    values.push(blob_id as u64);
+                }
+            }
+        }
+        let mut objs = [plane_id];
+        let mut counts = [props.len() as u32];
+        let mut atomic = [0u8; 56];
+        put_u32(&mut atomic, 0, DRM_MODE_PAGE_FLIP_EVENT | 0x200); // EVENT|NONBLOCK
+        put_u32(&mut atomic, 4, 1);
+        put_u64(&mut atomic, 8, objs.as_mut_ptr() as u64);
+        put_u64(&mut atomic, 16, counts.as_mut_ptr() as u64);
+        put_u64(&mut atomic, 24, props.as_mut_ptr() as u64);
+        put_u64(&mut atomic, 32, values.as_mut_ptr() as u64);
+        let ok = drm_ioctl(fd, DRM_IOCTL_MODE_ATOMIC, atomic.as_mut_ptr()).is_ok();
+        if blob_id != 0 {
+            let mut destroy = [0u8; 4];
+            put_u32(&mut destroy, 0, blob_id);
+            let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, destroy.as_mut_ptr());
+        }
+        ok
+    }
+
+    /// Queue a flip to `back`. On failure, degrade to direct
+    /// front-buffer writes (label updated) instead of freezing.
+    fn flip_to(&mut self, back: usize, damage: Option<Rect>) {
+        if self.flip_broken {
+            return;
+        }
+        if self.flip_pending && !self.wait_flip(100) {
+            // Previous flip still outstanding after 100ms: the
+            // driver is not completing flips. Degrade.
+            self.flip_broken = true;
+            self.label = "DRM/KMS (flip不可・直接描画)".to_string();
+            println!("[gui] DRM page flip did not complete; direct-draw fallback");
+            return;
+        }
+        // Atomic damage-clip commit first when available.
+        if let Some((plane_id, fb_prop, damage_prop)) = self.atomic {
+            if self.atomic_flip(back, plane_id, fb_prop, damage_prop, damage) {
+                self.flip_pending = true;
+                self.front = back;
+                return;
+            }
+            println!("[gui] DRM atomic commit failed; legacy page flip fallback");
+            self.atomic = None;
+            self.label = self.label.replace(" (damage)", "");
+        }
+        let mut flip = [0u8; 24];
+        put_u32(&mut flip, 0, self.crtc_id);
+        put_u32(&mut flip, 4, self.buffers[back].fb_id);
+        put_u32(&mut flip, 8, DRM_MODE_PAGE_FLIP_EVENT);
+        match drm_ioctl(self.fd(), DRM_IOCTL_MODE_PAGE_FLIP, flip.as_mut_ptr()) {
+            Ok(()) => {
+                self.flip_pending = true;
+                self.front = back;
+            }
+            Err(e) => {
+                self.flip_broken = true;
+                self.label = "DRM/KMS (flip不可・直接描画)".to_string();
+                println!("[gui] DRM page flip failed ({e}); direct-draw fallback");
+                // Show the back buffer we just drew via modeset.
+                let mut setcrtc = [0u8; 104];
+                let mut conn_list = [self.connector_id];
+                put_u64(&mut setcrtc, 0, conn_list.as_mut_ptr() as u64);
+                put_u32(&mut setcrtc, 8, 1);
+                put_u32(&mut setcrtc, 12, self.crtc_id);
+                put_u32(&mut setcrtc, 16, self.buffers[back].fb_id);
+                put_u32(&mut setcrtc, 32, 1);
+                setcrtc[36..104].copy_from_slice(&self.mode);
+                if drm_ioctl(self.fd(), DRM_IOCTL_MODE_SETCRTC, setcrtc.as_mut_ptr()).is_ok() {
+                    self.front = back;
+                }
+            }
+        }
+    }
+}
+
+fn libc_read(fd: c_int, buf: *mut u8, len: usize) -> isize {
+    extern "C" {
+        fn read(fd: c_int, buf: *mut u8, count: usize) -> isize;
+    }
+    unsafe { read(fd, buf, len) }
+}
+
+impl Drop for DrmDisplay {
+    fn drop(&mut self) {
+        // Restore the firmware CRTC if we saved one, hide the HW
+        // cursor, then release master so fbcon can take over.
+        if let Some((crtc, fb_id)) = &self.saved {
+            let mut restore = *crtc;
+            let mut conn_list = [self.connector_id];
+            put_u64(&mut restore, 0, conn_list.as_mut_ptr() as u64);
+            put_u32(&mut restore, 8, 1);
+            put_u32(&mut restore, 16, *fb_id);
+            let _ = drm_ioctl(self.fd(), DRM_IOCTL_MODE_SETCRTC, restore.as_mut_ptr());
+        }
+        if self.hw_cursor.is_some() {
+            let mut cur = [0u8; 28];
+            put_u32(&mut cur, 0, 0x01);
+            put_u32(&mut cur, 4, self.crtc_id);
+            let _ = drm_ioctl(self.fd(), DRM_IOCTL_MODE_CURSOR, cur.as_mut_ptr());
+        }
+        let _ = drm_ioctl(self.fd(), DRM_IOCTL_DROP_MASTER, std::ptr::null_mut());
+    }
+}
+
+enum DisplayKind {
+    Fb(Surface),
+    Drm(Box<DrmDisplay>),
+}
+
+/// The display the GUI presents to, with per-buffer previous
+/// canvas snapshots for diff presentation. DRM double buffering
+/// diffs against that buffer's two-frames-old content, so a
+/// partial-rect hint still diffs the full canvas there (the
+/// back buffer must be a complete frame before the flip).
+struct Display {
+    kind: DisplayKind,
+    prevs: [Vec<u32>; 2],
+    back: usize,
+    /// DRM: rect changed by the previous present + cursor rect.
+    /// The back buffer is two frames old, so blitting the union
+    /// of this frame's rect and last frame's rect (no diff scan)
+    /// makes it current before the flip.
+    drm_last_rect: Option<Rect>,
+    drm_cursor_rect: Option<Rect>,
+}
+
+impl Display {
+    fn open() -> io::Result<Display> {
+        if std::env::var("YADOOS_GUI_FB").ok().as_deref() != Some("1") {
+            // Prefer a DRM mode matching the firmware fb size.
+            let prefer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/fb0")
+                .ok()
+                .and_then(|f| {
+                    let mut var = [0u8; 160];
+                    let rc = unsafe {
+                        ioctl(f.as_raw_fd(), FBIOGET_VSCREENINFO, var.as_mut_ptr())
+                    };
+                    if rc < 0 {
+                        None
+                    } else {
+                        Some((get_u32(&var, 0), get_u32(&var, 4)))
+                    }
+                });
+            match DrmDisplay::open(prefer) {
+                Ok(d) => {
+                    return Ok(Display {
+                        kind: DisplayKind::Drm(Box::new(d)),
+                        prevs: [Vec::new(), Vec::new()],
+                        back: 1,
+                        drm_last_rect: None,
+                        drm_cursor_rect: None,
+                    });
+                }
+                Err(e) => {
+                    println!("[gui] DRM unavailable ({e}); using /dev/fb0");
+                }
+            }
+        } else {
+            println!("[gui] YADOOS_GUI_FB=1: using /dev/fb0");
+        }
+        Ok(Display {
+            kind: DisplayKind::Fb(Surface::open_fb()?),
+            prevs: [Vec::new(), Vec::new()],
+            back: 0,
+            drm_last_rect: None,
+            drm_cursor_rect: None,
+        })
+    }
+
+    fn w(&self) -> usize {
+        match &self.kind {
+            DisplayKind::Fb(s) => s.w,
+            DisplayKind::Drm(d) => d.buffers[0].surface.w,
+        }
+    }
+    fn h(&self) -> usize {
+        match &self.kind {
+            DisplayKind::Fb(s) => s.h,
+            DisplayKind::Drm(d) => d.buffers[0].surface.h,
+        }
+    }
+    fn scale(&self) -> f32 {
+        match &self.kind {
+            DisplayKind::Fb(s) => s.scale,
+            DisplayKind::Drm(d) => d.buffers[0].surface.scale,
+        }
+    }
+    fn label(&self) -> &str {
+        match &self.kind {
+            DisplayKind::Fb(_) => "fb直接描画",
+            DisplayKind::Drm(d) => &d.label,
+        }
+    }
+
+    /// Present the canvas (optionally only `rect` on fb; DRM
+    /// always diffs full-frame into the back buffer, then
+    /// flips). Returns changed pixel count.
+    fn present(&mut self, canvas: &Canvas, rect: Option<Rect>) -> usize {
+        match &mut self.kind {
+            DisplayKind::Fb(s) => s.present_diff(canvas, &mut self.prevs[0], rect),
+            DisplayKind::Drm(d) => {
+                if d.flip_broken {
+                    let front = d.front;
+                    return d.buffers[front]
+                        .surface
+                        .present_diff(canvas, &mut self.prevs[front], rect);
+                }
+                // The back buffer last showed the frame from two
+                // presents ago. Blit the union of this frame's
+                // rect, last frame's rect and the cursor rect
+                // (no full-canvas diff scan: that alone cost
+                // ~50ms/frame under TCG) and flip.
+                let full = (0, 0, canvas.w as i32, canvas.h as i32);
+                let mut r = rect.unwrap_or(full);
+                if let Some(l) = self.drm_last_rect {
+                    r = rect_union(r, l);
+                }
+                if let Some(cr) = self.drm_cursor_rect {
+                    r = rect_union(r, cr);
+                }
+                let back = self.back;
+                d.buffers[back].surface.blit_rect(canvas, r.0, r.1, r.2, r.3, 1.0);
+                d.flip_to(back, Some(r));
+                if !d.flip_broken {
+                    self.back = back ^ 1;
+                }
+                self.drm_last_rect = Some(rect.unwrap_or(full));
+                (r.2.max(0) as usize) * (r.3.max(0) as usize)
+            }
+        }
+    }
+
+    /// Full-canvas present with screensaver dimming.
+    fn present_dim(&mut self, canvas: &Canvas, dim: f32) {
+        match &mut self.kind {
+            DisplayKind::Fb(s) => s.blit(canvas, dim),
+            DisplayKind::Drm(d) => {
+                let back = if d.flip_broken { d.front } else { self.back };
+                d.buffers[back].surface.blit(canvas, dim);
+                if !d.flip_broken {
+                    d.flip_to(back, None);
+                    if !d.flip_broken {
+                        self.back = back ^ 1;
+                    }
+                }
+            }
+        }
+        // Dimmed pixels are not the canvas: force the next
+        // present to rewrite everything it must.
+        for prev in &mut self.prevs {
+            prev.iter_mut().for_each(|p| *p = u32::MAX);
+        }
+        self.drm_last_rect = None;
+    }
+
+    fn update_cursor(&mut self, canvas: &Canvas, old: Option<(i32, i32)>, new: Option<(i32, i32)>) {
+        // Remember where the software cursor touched the front
+        // buffer so the next flip blits over it in the back one.
+        let mut cr: Option<Rect> = None;
+        for pos in [old, new].into_iter().flatten() {
+            let r = (pos.0 - 4, pos.1 - 4, 40, 48);
+            cr = Some(match cr { Some(c) => rect_union(c, r), None => r });
+        }
+        if cr.is_some() {
+            self.drm_cursor_rect = cr;
+        }
+        match &mut self.kind {
+            DisplayKind::Fb(s) => s.update_cursor(canvas, old, new, 1.0),
+            DisplayKind::Drm(d) => {
+                if let Some((handle, cw, ch)) = d.hw_cursor {
+                    // drm_mode_cursor MOVE (and BO to hide/show).
+                    let mut cur = [0u8; 28];
+                    match new {
+                        Some((nx, ny)) => {
+                            let scale = d.buffers[0].surface.scale;
+                            // BO|MOVE first show, MOVE only after
+                            // (some drivers reject repeated BO).
+                            put_u32(&mut cur, 0, if d.hw_cursor_shown { 0x02 } else { 0x03 });
+                            put_u32(&mut cur, 4, d.crtc_id);
+                            put_u32(&mut cur, 8, (nx as f32 * scale).round() as i32 as u32);
+                            put_u32(&mut cur, 12, (ny as f32 * scale).round() as i32 as u32);
+                            put_u32(&mut cur, 16, cw);
+                            put_u32(&mut cur, 20, ch);
+                            put_u32(&mut cur, 24, handle);
+                        }
+                        None => {
+                            put_u32(&mut cur, 0, 0x01);
+                            put_u32(&mut cur, 4, d.crtc_id);
+                        }
+                    }
+                    let cursor_rc = drm_ioctl(d.fd(), DRM_IOCTL_MODE_CURSOR, cur.as_mut_ptr());
+                    if cursor_rc.is_ok() {
+                        d.hw_cursor_shown = new.is_some();
+                    }
+                    if cursor_rc.is_err() {
+                        // HW cursor stopped working: fall back
+                        // to software for the rest of the session.
+                        d.hw_cursor = None;
+                        d.label = "DRM/KMS page-flip".to_string();
+                        println!("[gui] HW cursor failed; software cursor fallback");
+                        let front = d.front;
+                        d.buffers[front].surface.update_cursor(canvas, old, new, 1.0);
+                    }
+                } else {
+                    // Software cursor on the front (scanned-out)
+                    // buffer, exactly like the fb path; the next
+                    // flip overwrites it and CursorState forces
+                    // a redraw after every present.
+                    let front = d.front;
+                    d.buffers[front].surface.update_cursor(canvas, old, new, 1.0);
+                }
+            }
         }
     }
 }
@@ -695,6 +1651,9 @@ impl Canvas {
     /// Draw UTF-8 text (ASCII 10x20 Share Tech Mono + 16x16 Japanese).
     /// Returns the drawn width in pixels.
     fn text(&mut self, x: i32, y: i32, s: &str, color: u32, scale: i32) -> i32 {
+        if scale == 1 {
+            return self.text1(x, y, s, color);
+        }
         let bytes = s.as_bytes();
         let mut cx = x;
         let mut i = 0;
@@ -767,9 +1726,259 @@ impl Canvas {
         cx - x
     }
 
+    /// Scale-1 text: glyph rows written straight into px with
+    /// the clip applied once per row span, iterating set bits
+    /// only (v0.13.1 glyph cache equivalent: the bitmaps are
+    /// the cache; the win is skipping per-pixel set() checks).
+    fn text1(&mut self, x: i32, y: i32, s: &str, color: u32) -> i32 {
+        let bytes = s.as_bytes();
+        let (ox, oy) = (self.ox + self.tx, self.oy + self.ty);
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = match self.clip {
+            Some((cx, cy, cw, ch)) => (cx, cy, cx + cw, cy + ch),
+            None => (0, 0, self.w as i32, self.h as i32),
+        };
+        let mut cx = x;
+        let mut i = 0;
+        while i < bytes.len() {
+            let (cp, consumed) = jpfont::decode_utf8(&bytes[i..]);
+            i += consumed.max(1);
+            if cp < 0x80 {
+                let idx = if (0x20..=0x7e).contains(&cp) {
+                    (cp - 0x20) as usize
+                } else {
+                    0
+                };
+                let glyph = &font::FONT[idx];
+                for (row, &bits) in glyph.iter().enumerate() {
+                    if bits == 0 {
+                        continue;
+                    }
+                    let yy = y + row as i32 + oy;
+                    if yy < clip_y0 || yy >= clip_y1 || yy < 0 || yy as usize >= self.h {
+                        continue;
+                    }
+                    let base = yy as usize * self.w;
+                    let mut b = bits;
+                    while b != 0 {
+                        let col = b.trailing_zeros() as i32;
+                        b &= b - 1;
+                        // FONT rows are MSB-first across 10 cols.
+                        let xx = cx + (9 - col) + ox;
+                        if xx >= clip_x0 && xx < clip_x1 && xx >= 0 && (xx as usize) < self.w {
+                            self.px[base + xx as usize] = color;
+                        }
+                    }
+                }
+                cx += 10;
+            } else if let Some(glyph) = jpfont::glyph(cp) {
+                for row in 0..16 {
+                    let bits = u16::from_be_bytes([glyph[row * 2], glyph[row * 2 + 1]]);
+                    if bits == 0 {
+                        continue;
+                    }
+                    let yy = y + 2 + row as i32 + oy;
+                    if yy < clip_y0 || yy >= clip_y1 || yy < 0 || yy as usize >= self.h {
+                        continue;
+                    }
+                    let base = yy as usize * self.w;
+                    let mut b = bits;
+                    while b != 0 {
+                        let col = b.trailing_zeros() as i32;
+                        b &= b - 1;
+                        let xx = cx + (15 - col) + ox;
+                        if xx >= clip_x0 && xx < clip_x1 && xx >= 0 && (xx as usize) < self.w {
+                            self.px[base + xx as usize] = color;
+                        }
+                    }
+                }
+                cx += 16;
+            } else {
+                self.border(cx + 1, y + 2, 14, 16, color);
+                cx += 16;
+            }
+        }
+        cx - x
+    }
+
     fn text_right(&mut self, right: i32, y: i32, s: &str, color: u32, scale: i32) {
         let w = text_width(s, scale);
         self.text(right - w, y, s, color, scale);
+    }
+
+    /// Nearest-neighbour scale-blit of a guest framebuffer into
+    /// `dst`, optionally only the part covered by source-space
+    /// `dirty` (v0.13.1 console path). The old code divided
+    /// floats per pixel and went through set() with clip checks
+    /// for the whole guest rect every frame (~9ms at 1080p on a
+    /// fast host, far worse on the real machine): now column/
+    /// row maps are integer, writes go straight into px rows,
+    /// 1:1 is a row memcpy, and a small dirty rect (cursor
+    /// blink, one window) touches only its destination span.
+    fn scale_blit(&mut self, src: &[u32], sw: usize, sh: usize, dst: Rect, dirty: Option<Rect>) {
+        let (dx, dy, dw, dh) = dst;
+        if sw == 0 || sh == 0 || dw <= 0 || dh <= 0 || src.len() < sw * sh {
+            return;
+        }
+        // Destination span to write (dirty mapped to dst space,
+        // padded 1px for rounding), in canvas coords.
+        let (mut x0, mut y0, mut x1, mut y1) = (dx, dy, dx + dw, dy + dh);
+        if let Some((gx, gy, gw, gh)) = dirty {
+            if gw <= 0 || gh <= 0 {
+                return;
+            }
+            x0 = dx + (gx.max(0) as i64 * dw as i64 / sw as i64) as i32 - 1;
+            y0 = dy + (gy.max(0) as i64 * dh as i64 / sh as i64) as i32 - 1;
+            x1 = dx + ((gx + gw).max(0) as i64 * dw as i64 / sw as i64) as i32 + 1;
+            y1 = dy + ((gy + gh).max(0) as i64 * dh as i64 / sh as i64) as i32 + 1;
+            x0 = x0.max(dx);
+            y0 = y0.max(dy);
+            x1 = x1.min(dx + dw);
+            y1 = y1.min(dy + dh);
+        }
+        // Apply orbit/translation/clip once.
+        let (ox, oy) = (self.ox + self.tx, self.oy + self.ty);
+        let mut cx0 = (x0 + ox).max(0);
+        let mut cy0 = (y0 + oy).max(0);
+        let mut cx1 = (x1 + ox).min(self.w as i32);
+        let mut cy1 = (y1 + oy).min(self.h as i32);
+        if let Some((ccx, ccy, ccw, cch)) = self.clip {
+            cx0 = cx0.max(ccx);
+            cy0 = cy0.max(ccy);
+            cx1 = cx1.min(ccx + ccw);
+            cy1 = cy1.min(ccy + cch);
+        }
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        if dw as usize == sw && dh as usize == sh {
+            // 1:1 direct transfer.
+            for yy in cy0..cy1 {
+                let sy = (yy - oy - dy) as usize;
+                let sx = (cx0 - ox - dx) as usize;
+                let n = (cx1 - cx0) as usize;
+                let dst_row = yy as usize * self.w + cx0 as usize;
+                self.px[dst_row..dst_row + n]
+                    .copy_from_slice(&src[sy * sw + sx..sy * sw + sx + n]);
+            }
+            return;
+        }
+        // Column map for the written span only, compressed
+        // into copy/fill segments once and reused for every
+        // row (near-1:1 = long memcpy segments, upscale =
+        // fill segments; per-pixel gather was several times
+        // slower, and re-detecting runs per row wasted the win
+        // at 1.5x upscale where runs are 1-2px).
+        let cols: Vec<usize> = (cx0..cx1)
+            .map(|xx| {
+                let rel = (xx - ox - dx).max(0) as usize;
+                (rel * sw / dw as usize).min(sw - 1)
+            })
+            .collect();
+        // (dst_off, len, src_off, is_fill)
+        let mut segs: Vec<(usize, usize, usize, bool)> = Vec::new();
+        let mut i = 0;
+        while i < cols.len() {
+            let start = i;
+            if i + 1 < cols.len() && cols[i + 1] == cols[i] + 1 {
+                while i + 1 < cols.len() && cols[i + 1] == cols[i] + 1 {
+                    i += 1;
+                }
+                i += 1;
+                segs.push((start, i - start, cols[start], false));
+            } else if i + 1 < cols.len() && cols[i + 1] == cols[i] {
+                while i + 1 < cols.len() && cols[i + 1] == cols[i] {
+                    i += 1;
+                }
+                i += 1;
+                segs.push((start, i - start, cols[start], true));
+            } else {
+                segs.push((start, 1, cols[start], true));
+                i += 1;
+            }
+        }
+        let mut prev_sy: Option<usize> = None;
+        for yy in cy0..cy1 {
+            let rel_y = (yy - oy - dy).max(0) as usize;
+            let sy = (rel_y * sh / dh as usize).min(sh - 1);
+            let dst_row = yy as usize * self.w + cx0 as usize;
+            if prev_sy == Some(sy) && yy > cy0 {
+                // Upscale row repeat: memcpy the row above.
+                self.px.copy_within(dst_row - self.w..dst_row - self.w + cols.len(), dst_row);
+                continue;
+            }
+            prev_sy = Some(sy);
+            let src_row = &src[sy * sw..(sy + 1) * sw];
+            let out = &mut self.px[dst_row..dst_row + cols.len()];
+            for &(off, len, src_off, is_fill) in &segs {
+                if is_fill {
+                    out[off..off + len].fill(src_row[src_off]);
+                } else {
+                    out[off..off + len].copy_from_slice(&src_row[src_off..src_off + len]);
+                }
+            }
+        }
+    }
+
+    /// Paste a cached sprite (drag window image, gauge face)
+    /// at (x, y). Pixels equal to `transparent` are skipped
+    /// when Some. Row memcpy when opaque.
+    fn blit_sprite(&mut self, sprite: &[u32], sw: usize, sh: usize, x: i32, y: i32, transparent: Option<u32>) {
+        if sw == 0 || sh == 0 || sprite.len() < sw * sh {
+            return;
+        }
+        let (ox, oy) = (self.ox + self.tx, self.oy + self.ty);
+        let mut cx0 = (x + ox).max(0);
+        let mut cy0 = (y + oy).max(0);
+        let mut cx1 = (x + sw as i32 + ox).min(self.w as i32);
+        let mut cy1 = (y + sh as i32 + oy).min(self.h as i32);
+        if let Some((ccx, ccy, ccw, cch)) = self.clip {
+            cx0 = cx0.max(ccx);
+            cy0 = cy0.max(ccy);
+            cx1 = cx1.min(ccx + ccw);
+            cy1 = cy1.min(ccy + cch);
+        }
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let sx0 = (cx0 - ox - x) as usize;
+        let n = (cx1 - cx0) as usize;
+        for yy in cy0..cy1 {
+            let sy = (yy - oy - y) as usize;
+            let src = &sprite[sy * sw + sx0..sy * sw + sx0 + n];
+            let dst = yy as usize * self.w + cx0 as usize;
+            match transparent {
+                None => self.px[dst..dst + n].copy_from_slice(src),
+                Some(t) => {
+                    for (i, &px) in src.iter().enumerate() {
+                        if px != t {
+                            self.px[dst + i] = px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copy a canvas rectangle out as a sprite (drag capture).
+    fn capture(&self, r: Rect) -> Vec<u32> {
+        let (x, y, w, h) = r;
+        let mut out = vec![0u32; (w.max(0) * h.max(0)) as usize];
+        for yy in 0..h.max(0) {
+            let sy = y + yy;
+            if sy < 0 || sy as usize >= self.h {
+                continue;
+            }
+            let sx0 = x.max(0);
+            let sx1 = (x + w).min(self.w as i32);
+            if sx1 <= sx0 {
+                continue;
+            }
+            let src = sy as usize * self.w + sx0 as usize;
+            let dst = yy as usize * w.max(0) as usize + (sx0 - x) as usize;
+            out[dst..dst + (sx1 - sx0) as usize]
+                .copy_from_slice(&self.px[src..src + (sx1 - sx0) as usize]);
+        }
+        out
     }
 
     /// Plain thin progress bar: dark grey track, light fill.
@@ -827,6 +2036,7 @@ const KEY_SHIFT_R: u16 = 54;
 const KEY_CAPS: u16 = 58;
 const KEY_F2: u16 = 60;
 const KEY_F9: u16 = 67;
+const KEY_F11: u16 = 87;
 const KEY_HOME: u16 = 102;
 const KEY_UP: u16 = 103;
 const KEY_PAGEUP: u16 = 104;
@@ -1226,6 +2436,7 @@ enum Owner {
     Modal,
 }
 
+#[derive(Clone)]
 struct Btn {
     rect: Rect,
     action: Action,
@@ -1275,6 +2486,7 @@ enum Action {
     ConsoleRefresh,
     ConsoleGrab,
     ConsoleReconnect,
+    ConsoleFullscreen,
     SelectSnapshot(String),
     CreateSnapshot,
     AskSnapshotRollback,
@@ -3519,6 +4731,7 @@ struct Drag {
     dy: i32,
     resize: bool,
     moved: bool,
+    start_rect: Rect,
 }
 
 struct EditResult {
@@ -3615,6 +4828,21 @@ struct Ui {
     console_buttons: u8,
     console_keys: Vec<(u16, u32)>, // (evdev code, keysym sent) held in guest
     console_guest_rect: Option<(i32, i32, i32, i32)>, // displayed guest image
+    /// Guest-space union of RFB dirty rects not yet rendered
+    /// (v0.13.1: scale/present only this span).
+    console_dirty: Option<Rect>,
+    /// RFB decode cost EMA (reader thread, ms/frame).
+    console_decode_ms: f32,
+    /// Console fullscreen: guest fills the whole display
+    /// (display-main VM use). F11 / 全画面 button toggles.
+    console_fullscreen: bool,
+    console_fs_hint_until: Instant,
+    /// During drag-base capture: hide this window but keep it
+    /// focused (taskbar/title colours must match the drag).
+    drag_base_app: Option<App>,
+    /// Destination rect of the last partial console frame
+    /// (mapped dirty span), for a tight present.
+    console_present_rect: Option<Rect>,
     ctrl: bool,
     log_scroll: usize, // lines scrolled up from the tail
     net_diag: Vec<String>,
@@ -3631,6 +4859,11 @@ struct Ui {
     /// hardware instead of guessed.
     gui_frame_ms: f32,
     gui_fps: u32,
+    /// Render/present split + active display backend label,
+    /// shown next to draw ms/fps (v0.13.1).
+    gui_render_ms: f32,
+    gui_present_ms: f32,
+    display_label: String,
     ifaces_cache: (Vec<crate::hostdev::IfaceInfo>, Instant),
     // v0.12.0 operations tabs. Heavy collection (setup facts,
     // external-device scan, history file) is cached and refreshed
@@ -3840,6 +5073,12 @@ impl Ui {
             console_buttons: 0,
             console_keys: Vec::new(),
             console_guest_rect: None,
+            console_dirty: None,
+            console_decode_ms: 0.0,
+            console_fullscreen: false,
+            console_fs_hint_until: Instant::now(),
+            drag_base_app: None,
+            console_present_rect: None,
             ctrl: false,
             log_scroll: 0,
             net_diag: Vec::new(),
@@ -3853,6 +5092,9 @@ impl Ui {
             meters_on: load_meters_on(),
             gui_frame_ms: 0.0,
             gui_fps: 0,
+            gui_render_ms: 0.0,
+            gui_present_ms: 0.0,
+            display_label: String::new(),
             ifaces_cache: (Vec::new(), Instant::now() - Duration::from_secs(10)),
             ops2_cache: None,
             ops2_result: String::new(),
@@ -3927,6 +5169,9 @@ impl Ui {
 
     /// Focused app = topmost non-minimized window.
     fn focused(&self) -> Option<App> {
+        if let Some(app) = self.drag_base_app {
+            return Some(app);
+        }
         self.windows
             .iter()
             .rev()
@@ -5493,26 +6738,63 @@ fn app_icon(c: &mut Canvas, app: App, x: i32, y: i32, size: i32, on_dark: bool) 
     );
 }
 
+/// Desktop gradient, pre-rendered once per canvas size
+/// (v0.13.1): full-scene renders memcpy it instead of
+/// recomputing 1080 row colours + fills every frame.
+fn desktop_gradient(c: &mut Canvas) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(usize, usize, Vec<u32>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let stale = cache
+            .as_ref()
+            .map(|(w, h, _)| *w != c.w || *h != c.h)
+            .unwrap_or(true);
+        if stale {
+            let mut px = vec![0u32; c.w * c.h];
+            for y in 0..c.h {
+                let t = y as f32 / c.h.max(1) as f32;
+                let r = (0x2b as f32 + (0x1f - 0x2b) as f32 * t) as u32;
+                let g = (0x38 as f32 + (0x29 - 0x38) as f32 * t) as u32;
+                let b = (0x45 as f32 + (0x34 - 0x45) as f32 * t) as u32;
+                px[y * c.w..(y + 1) * c.w].fill((r << 16) | (g << 8) | b);
+            }
+            *cache = Some((c.w, c.h, px));
+        }
+        let (_, _, px) = cache.as_ref().unwrap();
+        c.px.copy_from_slice(px);
+    });
+}
+
+/// One gradient row colour (meters partial repaint).
+fn gradient_row(sh: i32, y: i32) -> u32 {
+    let t = y as f32 / sh.max(1) as f32;
+    let r = (0x2b as f32 + (0x1f - 0x2b) as f32 * t) as u32;
+    let g = (0x38 as f32 + (0x29 - 0x38) as f32 * t) as u32;
+    let b = (0x45 as f32 + (0x34 - 0x45) as f32 * t) as u32;
+    (r << 16) | (g << 8) | b
+}
+
 fn render(c: &mut Canvas, snap: &Snap, ui: &mut Ui, mouse: (i32, i32), mouse_seen: bool) {
     let (sw, sh) = (c.w as i32, c.h as i32);
     ui.screen = (sw, sh);
     ui.buttons.clear();
     c.clip = None;
-    // Desktop: calm dark slate with a subtle vertical gradient.
-    for y in 0..sh {
-        let t = y as f32 / sh.max(1) as f32;
-        let r = (0x2b as f32 + (0x1f - 0x2b) as f32 * t) as u32;
-        let g = (0x38 as f32 + (0x29 - 0x38) as f32 * t) as u32;
-        let b = (0x45 as f32 + (0x34 - 0x45) as f32 * t) as u32;
-        c.fill(0, y, sw, 1, (r << 16) | (g << 8) | b);
+    if ui.console_fullscreen && render_console_fullscreen(c, snap, ui, true) {
+        c.clip = None;
+        return;
     }
+    // Desktop: calm dark slate with a subtle vertical gradient.
+    desktop_gradient(c);
     render_desktop(c, snap, ui, mouse, mouse_seen);
 
     // Windows bottom-to-top; content is clipped to the window body.
     let windows = ui.windows.clone();
     let focused = ui.focused();
     for win in &windows {
-        if win.minimized {
+        if win.minimized || ui.drag_base_app == Some(win.app) {
             continue;
         }
         render_window(
@@ -5887,7 +7169,50 @@ fn gauge_point(cx: i32, cy: i32, r: f32, frac: f32) -> (i32, i32) {
     )
 }
 
+/// Static gauge face (bezel/discs/red arc/ticks/numbers/label)
+/// pre-rendered per (radius, label, dimmed) with a transparent
+/// sentinel outside the bezel (v0.13.1): needle frames paste
+/// the face and draw only needle+hub, instead of ~40 disc/line/
+/// text operations per dial at 15fps.
+fn gauge_face(r: i32, label: &str, dimmed: bool) -> (std::rc::Rc<Vec<u32>>, usize) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<((i32, String, bool), std::rc::Rc<Vec<u32>>, usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, px, side)) = cache
+            .iter()
+            .find(|(k, _, _)| k.0 == r && k.1 == label && k.2 == dimmed)
+        {
+            return (px.clone(), *side);
+        }
+        let side = (2 * r + 2).max(2) as usize;
+        let mut tmp = Canvas::new(side, side);
+        tmp.px.iter_mut().for_each(|p| *p = u32::MAX);
+        draw_gauge_face(&mut tmp, r + 1, r + 1, r, label, dimmed);
+        let px = std::rc::Rc::new(tmp.px);
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push(((r, label.to_string(), dimmed), px.clone(), side));
+        (px, side)
+    })
+}
+
 fn draw_gauge(c: &mut Canvas, cx: i32, cy: i32, r: i32, frac: f32, label: &str, dimmed: bool) {
+    let (face_px, side) = gauge_face(r, label, dimmed);
+    c.blit_sprite(&face_px, side, side, cx - r - 1, cy - r - 1, Some(u32::MAX));
+    // Needle with a short tail.
+    let (tx, ty) = gauge_point(cx, cy, (r as f32 * 0.83) as f32, frac);
+    let (bx, by) = gauge_point(cx, cy, -(r as f32 * 0.22), frac);
+    c.line(bx, by, tx, ty, 3, 0xe8_9c_2e);
+    // Center hub.
+    c.disc(cx, cy, (r / 10).clamp(5, 9), 0x8d_99_a5);
+    c.disc(cx, cy, (r / 22).clamp(2, 4), 0x2b_36_42);
+}
+
+fn draw_gauge_face(c: &mut Canvas, cx: i32, cy: i32, r: i32, label: &str, dimmed: bool) {
     let face = 0x14_1c_24;
     let tick_col = if dimmed { 0x55_63_70 } else { 0xd7_de_e6 };
     // Bezel + face.
@@ -5929,13 +7254,6 @@ fn draw_gauge(c: &mut Canvas, cx: i32, cy: i32, r: i32, frac: f32, label: &str, 
     // Label inside the dial, below the hub (car-cluster style).
     let tw = text_width(label, 1);
     c.text(cx - tw / 2, cy + r / 3, label, 0xa9_b8_c4, 1);
-    // Needle with a short tail.
-    let (tx, ty) = gauge_point(cx, cy, (r as f32 * 0.83) as f32, frac);
-    let (bx, by) = gauge_point(cx, cy, -(r as f32 * 0.22), frac);
-    c.line(bx, by, tx, ty, 3, 0xe8_9c_2e);
-    // Center hub.
-    c.disc(cx, cy, (r / 10).clamp(5, 9), 0x8d_99_a5);
-    c.disc(cx, cy, (r / 22).clamp(2, 4), 0x2b_36_42);
 }
 
 fn render_meters(c: &mut Canvas, ui: &Ui) {
@@ -6513,11 +7831,14 @@ fn render_host(c: &mut Canvas, snap: &Snap, ui: &mut Ui, r: Rect, mouse: (i32, i
         (
             "UIスケール".into(),
             format!(
-                "{:.0}%（論理 {}x{}）描画 {:.1}ms {}fps",
+                "{:.0}%（論理 {}x{}）{} 描画 {:.1}ms（生成{:.1}+転送{:.1}）{}fps",
                 ui.ui_scale * 100.0,
                 ui.screen.0,
                 ui.screen.1,
+                ui.display_label,
                 ui.gui_frame_ms,
+                ui.gui_render_ms,
+                ui.gui_present_ms,
                 ui.gui_fps
             ),
         ),
@@ -6971,27 +8292,27 @@ fn render_console(
         let dx = screen.0 + (screen.2 - dw) / 2;
         let dy = screen.1 + (screen.3 - dh) / 2;
         ui.console_guest_rect = Some((dx, dy, dw, dh));
-        for yy in 0..dh {
-            let sy = ((yy as f32 / scale) as usize).min(live.h - 1);
-            let row = sy * live.w;
-            for xx in 0..dw {
-                let sx = ((xx as f32 / scale) as usize).min(live.w - 1);
-                c.set(dx + xx, dy + yy, live.px[row + sx]);
-            }
-        }
+        // Full scene render: the screen area was just filled
+        // dark, so the whole guest image is drawn -- but via
+        // the integer scale_blit, not per-pixel float/set().
+        // (Dirty-only updates take the partial path in run().)
+        let (lw, lh) = (live.w, live.h);
+        let live_px = &ui.live.as_ref().unwrap().px;
+        c.scale_blit(live_px, lw, lh, (dx, dy, dw, dh), None);
+        let _ = scale;
         if ui.console_grabbed {
             c.border(dx - 2, dy - 2, dw + 4, dh + 4, ACCENT);
             c.border(dx - 3, dy - 3, dw + 6, dh + 6, ACCENT);
         }
         let label = if ui.console_grabbed {
             format!(
-                "操作中 {}x{} / {} fps（Ctrl+Altで解除）",
-                live.w, live.h, live.fps
+                "操作中 {}x{} / {} fps / デコード{:.1}ms（Ctrl+Altで解除、F11で全画面）",
+                live.w, live.h, live.fps, ui.console_decode_ms
             )
         } else {
             format!(
-                "{}x{} / {} fps（画面クリックで操作開始）",
-                live.w, live.h, live.fps
+                "{}x{} / {} fps / デコード{:.1}ms（画面クリックで操作開始、F11で全画面）",
+                live.w, live.h, live.fps, ui.console_decode_ms
             )
         };
         c.fill(
@@ -7047,13 +8368,8 @@ fn render_console(
                 let dh = (shot.h as f32 * scale) as i32;
                 let dx = screen.0 + (screen.2 - dw) / 2;
                 let dy = screen.1 + 80 + ((screen.3 - 80) - dh) / 2;
-                for yy in 0..dh {
-                    let sy = ((yy as f32 / scale) as usize).min(shot.h - 1);
-                    for xx in 0..dw {
-                        let sx = ((xx as f32 / scale) as usize).min(shot.w - 1);
-                        c.set(dx + xx, dy + yy, shot.px[sy * shot.w + sx]);
-                    }
-                }
+                c.scale_blit(&shot.px, shot.w, shot.h, (dx, dy, dw, dh), None);
+                let _ = scale;
             }
         }
     } else if let Some(shot) = &ui.console_shot {
@@ -7064,19 +8380,8 @@ fn render_console(
             let dh = (shot.h as f32 * scale) as i32;
             let dx = screen.0 + (screen.2 - dw) / 2;
             let dy = screen.1 + (screen.3 - dh) / 2;
-            for yy in 0..dh {
-                let sy = (yy as f32 / scale) as usize;
-                if sy >= shot.h {
-                    break;
-                }
-                for xx in 0..dw {
-                    let sx = (xx as f32 / scale) as usize;
-                    if sx >= shot.w {
-                        break;
-                    }
-                    c.set(dx + xx, dy + yy, shot.px[sy * shot.w + sx]);
-                }
-            }
+            c.scale_blit(&shot.px, shot.w, shot.h, (dx, dy, dw, dh), None);
+            let _ = scale;
             c.text(
                 screen.0 + 8,
                 screen.1 + screen.3 - 24,
@@ -7098,7 +8403,7 @@ fn render_console(
     }
     // Key buttons + text send.
     let by = y + h - 96;
-    let keys: [(&str, Action); 8] = [
+    let keys: [(&str, Action); 9] = [
         (
             if ui.console_grabbed {
                 "解除 (Ctrl+Alt)"
@@ -7114,8 +8419,9 @@ fn render_console(
         ("Ctrl+Alt+Del", Action::ConsoleKey("ctrl-alt-del")),
         ("F12", Action::ConsoleKey("f12")),
         ("画面更新", Action::ConsoleRefresh),
+        ("全画面 (F11)", Action::ConsoleFullscreen),
     ];
-    let bw = (w - pad * 2 - 70) / 8;
+    let bw = (w - pad * 2 - 80) / 9;
     for (i, (label, action)) in keys.iter().enumerate() {
         let br = (x + pad + i as i32 * (bw + 10), by, bw, 38);
         // Screenshot refresh only applies when VNC is off;
@@ -7175,6 +8481,306 @@ fn render_console(
         true,
     );
     ui.btn(send_r, Action::ConsoleTextFocus, running);
+}
+
+/// Guest image rect for fullscreen: whole display, aspect kept.
+/// Map a guest-space dirty rect into destination coords.
+fn guest_dirty_to_dst(dst: Rect, gw: usize, gh: usize, dirty: Rect) -> Rect {
+    let (dx, dy, dw, dh) = dst;
+    let x0 = dx + (dirty.0.max(0) as i64 * dw as i64 / gw.max(1) as i64) as i32 - 2;
+    let y0 = dy + (dirty.1.max(0) as i64 * dh as i64 / gh.max(1) as i64) as i32 - 2;
+    let x1 = dx + ((dirty.0 + dirty.2).max(0) as i64 * dw as i64 / gw.max(1) as i64) as i32 + 2;
+    let y1 = dy + ((dirty.1 + dirty.3).max(0) as i64 * dh as i64 / gh.max(1) as i64) as i32 + 2;
+    (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+}
+
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    let x0 = a.0.min(b.0);
+    let y0 = a.1.min(b.1);
+    let x1 = (a.0 + a.2).max(b.0 + b.2);
+    let y1 = (a.1 + a.3).max(b.1 + b.3);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+fn fullscreen_guest_rect(screen: (i32, i32), gw: usize, gh: usize) -> Rect {
+    let (sw, sh) = screen;
+    if gw == 0 || gh == 0 {
+        return (0, 0, sw, sh);
+    }
+    let scale = (sw as f32 / gw as f32).min(sh as f32 / gh as f32);
+    let dw = ((gw as f32 * scale) as i32).clamp(1, sw);
+    let dh = ((gh as f32 * scale) as i32).clamp(1, sh);
+    ((sw - dw) / 2, (sh - dh) / 2, dw, dh)
+}
+
+/// Console fullscreen (v0.13.1, display-main VM use): the guest
+/// fills the display -- no taskbar, meters, window chrome or
+/// background repaint of any kind while it is up. `full` draws
+/// the whole guest image (scene render); otherwise only the
+/// accumulated RFB dirty span is scaled in (partial frame).
+/// Returns false when there is no live guest to show, so the
+/// caller falls back to the normal desktop.
+fn render_console_fullscreen(c: &mut Canvas, snap: &Snap, ui: &mut Ui, full: bool) -> bool {
+    let Some(id) = ui.selected else { return false };
+    let running = snap.status_of(id).map(|s| s.running).unwrap_or(false);
+    let live_ok = ui
+        .live
+        .as_ref()
+        .map(|l| l.vm == id && l.w > 0 && !l.px.is_empty())
+        .unwrap_or(false);
+    if !running || !live_ok {
+        ui.console_fullscreen = false;
+        ui.console_guest_rect = None;
+        return false;
+    }
+    let (sw, sh) = (c.w as i32, c.h as i32);
+    let (gw, gh, fps) = {
+        let live = ui.live.as_ref().unwrap();
+        (live.w, live.h, live.fps)
+    };
+    let rect = fullscreen_guest_rect((sw, sh), gw, gh);
+    ui.console_guest_rect = Some(rect);
+    if full {
+        c.fill(0, 0, sw, sh, 0x00_00_00);
+        let live_px = &ui.live.as_ref().unwrap().px;
+        c.scale_blit(live_px, gw, gh, rect, None);
+    } else if let Some(dirty) = ui.console_dirty.take() {
+        ui.console_present_rect = Some(guest_dirty_to_dst(rect, gw, gh, dirty));
+        let live_px = &ui.live.as_ref().unwrap().px;
+        c.scale_blit(live_px, gw, gh, rect, Some(dirty));
+    }
+    // Hint overlay: shown briefly after entering fullscreen and
+    // whenever the grab state is off, never over a grabbed
+    // display-main guest during steady use.
+    if !ui.console_grabbed || Instant::now() < ui.console_fs_hint_until {
+        let label = if ui.console_grabbed {
+            format!(
+                "全画面 {}x{} / {} fps / デコード{:.1}ms（Ctrl+Altで操作解除、F11/Escで全画面終了）",
+                gw, gh, fps, ui.console_decode_ms
+            )
+        } else {
+            format!(
+                "全画面 {}x{} / {} fps（クリックで操作開始、F11/Escで全画面終了）",
+                gw, gh, fps
+            )
+        };
+        let w = text_width(&label, 1) + 24;
+        c.fill(12, sh - 40, w, 28, 0x10_14_18);
+        c.border(12, sh - 40, w, 28, ACCENT);
+        c.text(24, sh - 34, &label, 0xa9_b8_c4, 1);
+    }
+    ui.current_owner = Owner::Window(App::Console);
+    ui.btn((0, 0, sw, sh), Action::ConsoleGrab, true);
+    true
+}
+
+/// Partial console frame (v0.13.1): only the guest image
+/// changed, so re-render just the console window (its body is
+/// repainted, the guest span scaled from the dirty union) and
+/// present only its rectangle. Returns the present rect, or
+/// None when a full scene render is required (overlays,
+/// console not topmost, no live guest).
+fn render_console_partial(
+    c: &mut Canvas,
+    snap: &Snap,
+    ui: &mut Ui,
+    _mouse: (i32, i32),
+    _mouse_seen: bool,
+) -> Option<Rect> {
+    if ui.start_open || ui.confirm.is_some() {
+        return None;
+    }
+    if !ui.message.is_empty() && ui.message_at.elapsed() < Duration::from_secs(8) {
+        return None;
+    }
+    if ui.focused() != Some(App::Console) {
+        return None;
+    }
+    let win = ui.win(App::Console)?.clone();
+    if win.minimized {
+        return None;
+    }
+    let id = ui.selected?;
+    let status = snap.status_of(id)?;
+    if !status.running || !status.def.vnc_enabled {
+        return None;
+    }
+    let live_ok = ui
+        .live
+        .as_ref()
+        .map(|l| l.vm == id && l.w > 0 && !l.px.is_empty())
+        .unwrap_or(false);
+    if !live_ok {
+        return None;
+    }
+    // Replicate render_console's screen geometry (content rect
+    // from render_window, pad 16, note-dependent screen_top).
+    let (x, y, w, h) = (win.rect.0 + 1, win.rect.1 + TITLE_H + 1, win.rect.2 - 2, win.rect.3 - TITLE_H - 2);
+    let note = !status.def.migrated_to.is_empty() || status.def.spice_enabled;
+    let screen_top = if note { 66 } else { 44 };
+    let pad = 16;
+    let screen = (x + pad, y + screen_top, w - pad * 2, h - screen_top - 108);
+    if screen.2 <= 0 || screen.3 <= 0 {
+        return None;
+    }
+    let (gw, gh, fps) = {
+        let live = ui.live.as_ref().unwrap();
+        (live.w, live.h, live.fps)
+    };
+    let scale = (screen.2 as f32 / gw as f32).min(screen.3 as f32 / gh as f32);
+    let dw = (gw as f32 * scale) as i32;
+    let dh = (gh as f32 * scale) as i32;
+    let dx = screen.0 + (screen.2 - dw) / 2;
+    let dy = screen.1 + (screen.3 - dh) / 2;
+    ui.console_guest_rect = Some((dx, dy, dw, dh));
+    c.clip = Some((win.rect.0, win.rect.1, win.rect.2, win.rect.3));
+    let mut present = (screen.0 - 4, screen.1 - 4, screen.2 + 8, screen.3 + 8);
+    if let Some(dirty) = ui.console_dirty.take() {
+        present = guest_dirty_to_dst((dx, dy, dw, dh), gw, gh, dirty);
+        let live_px = &ui.live.as_ref().unwrap().px;
+        c.scale_blit(live_px, gw, gh, (dx, dy, dw, dh), Some(dirty));
+    }
+    if ui.console_grabbed {
+        c.border(dx - 2, dy - 2, dw + 4, dh + 4, ACCENT);
+        c.border(dx - 3, dy - 3, dw + 6, dh + 6, ACCENT);
+    }
+    let label = if ui.console_grabbed {
+        format!(
+            "操作中 {}x{} / {} fps / デコード{:.1}ms（Ctrl+Altで解除、F11で全画面）",
+            gw, gh, fps, ui.console_decode_ms
+        )
+    } else {
+        format!(
+            "{}x{} / {} fps / デコード{:.1}ms（画面クリックで操作開始、F11で全画面）",
+            gw, gh, fps, ui.console_decode_ms
+        )
+    };
+    c.fill(screen.0 + 4, screen.1 + screen.3 - 28, text_width(&label, 1) + 16, 24, 0x10_14_18);
+    c.text(screen.0 + 12, screen.1 + screen.3 - 24, &label, 0xa9_b8_c4, 1);
+    c.clip = None;
+    // Union with the label strip at the screen bottom.
+    let label_rect = (screen.0, screen.1 + screen.3 - 32, screen.2, 32);
+    let x0 = present.0.min(label_rect.0);
+    let y0 = present.1.min(label_rect.1);
+    let x1 = (present.0 + present.2).max(label_rect.0 + label_rect.2);
+    let y1 = (present.1 + present.3).max(label_rect.1 + label_rect.3);
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+// ------------------------------------------------------ drag cache ----
+//
+// Window drag compositor (v0.13.1): at drag start, capture the
+// scene without the dragged window (base) and the window itself
+// (sprite). Drag frames are then base memcpy + sprite paste
+// (+ stretched sprite for resize), instead of re-rendering
+// desktop/meters/every window per mouse move. The full render
+// resumes on release, so content stays exact.
+
+struct DragCache {
+    app: App,
+    resize: bool,
+    base: Vec<u32>,
+    base_buttons: Vec<Btn>,
+    sprite: Vec<u32>,
+    sprite_w: usize,
+    sprite_h: usize,
+    /// Window rect when captured (sprite paste origin offset
+    /// includes the 6px shadow).
+    start_rect: Rect,
+}
+
+fn capture_drag_cache(
+    c: &mut Canvas,
+    snap: &Snap,
+    ui: &mut Ui,
+    mouse: (i32, i32),
+    mouse_seen: bool,
+) -> Option<DragCache> {
+    let drag = ui.drag.as_ref()?;
+    let (app, resize) = (drag.app, drag.resize);
+    let win = ui.win(app)?.clone();
+    if win.minimized || win.maximized {
+        return None;
+    }
+    let start_rect = drag.start_rect;
+    // Sprite: current canvas still shows the window at
+    // start_rect (drag_to moved the model, not yet rendered).
+    // Capture window + shadow.
+    let sprite_rect = (start_rect.0, start_rect.1, start_rect.2 + 6, start_rect.3 + 6);
+    let sprite = c.capture(sprite_rect);
+    // Base: render the scene with the window hidden but still
+    // focused, so other title bars / taskbar match the drag.
+    ui.drag_base_app = Some(app);
+    render(c, snap, ui, mouse, mouse_seen);
+    ui.drag_base_app = None;
+    let base = c.px.clone();
+    let base_buttons = ui.buttons.clone();
+    Some(DragCache {
+        app,
+        resize,
+        base,
+        base_buttons,
+        sprite,
+        sprite_w: sprite_rect.2.max(0) as usize,
+        sprite_h: sprite_rect.3.max(0) as usize,
+        start_rect,
+    })
+}
+
+fn render_drag_frame(c: &mut Canvas, ui: &mut Ui, cache: &DragCache) -> bool {
+    let Some(win) = ui.win(cache.app).cloned() else {
+        return false;
+    };
+    if c.px.len() != cache.base.len() {
+        return false;
+    }
+    c.px.copy_from_slice(&cache.base);
+    c.clip = None;
+    if cache.resize {
+        // Stretched preview; exact content on release.
+        c.scale_blit(
+            &cache.sprite,
+            cache.sprite_w,
+            cache.sprite_h,
+            (win.rect.0, win.rect.1, win.rect.2 + 6, win.rect.3 + 6),
+            None,
+        );
+    } else {
+        c.blit_sprite(
+            &cache.sprite,
+            cache.sprite_w,
+            cache.sprite_h,
+            win.rect.0,
+            win.rect.1,
+            None,
+        );
+    }
+    // Buttons: base scene buttons + dragged window's chrome
+    // buttons shifted by the drag delta (content buttons are
+    // inert mid-drag; clicks land after release + full render).
+    ui.buttons = cache.base_buttons.clone();
+    let (dx, dy) = (
+        win.rect.0 - cache.start_rect.0,
+        win.rect.1 - cache.start_rect.1,
+    );
+    ui.current_owner = Owner::Window(cache.app);
+    for (i, action) in [
+        Action::MinimizeWindow(cache.app),
+        Action::MaximizeWindow(cache.app),
+        Action::CloseWindow(cache.app),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = (
+            cache.start_rect.0 + cache.start_rect.2 - (3 - i as i32) * 44 + dx,
+            cache.start_rect.1 + 1 + dy,
+            43,
+            TITLE_H,
+        );
+        ui.btn(r, action, true);
+    }
+    true
 }
 
 fn render_snapshots(
@@ -10997,6 +12603,8 @@ enum LiveMsg {
         dirty: (usize, usize, usize, usize),
         px: Vec<u32>, // cropped to dirty rect
         frames: u64,
+        /// Reader-side decode+transfer time for this frame.
+        decode_ms: f32,
     },
     Status(String),
 }
@@ -11021,6 +12629,22 @@ impl LiveConsole {
     fn send(&self, cmd: LiveCmd) {
         let _ = self.tx.send(cmd);
     }
+}
+
+/// Block until `fd` is readable (or error). Used to time RFB
+/// decode separately from guest idle time.
+fn wait_readable(fd: c_int) {
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    }
+    let mut pfd = PollFd { fd, events: 0x1, revents: 0 };
+    unsafe { poll(&mut pfd, 1, -1) };
 }
 
 fn spawn_live_console(vm: u32, addr: String, port: u16, password: String) -> LiveConsole {
@@ -11068,11 +12692,20 @@ fn spawn_live_console(vm: u32, addr: String, port: u16, password: String) -> Liv
         {
             let alive = alive.clone();
             let msg_tx = msg_tx.clone();
-            let mut reader = match stream.try_clone() {
+            let reader_stream = match stream.try_clone() {
                 Ok(r) => r,
                 Err(_) => return,
             };
-            let _ = reader.set_read_timeout(None);
+            let _ = reader_stream.set_read_timeout(None);
+            let reader_fd = reader_stream.as_raw_fd();
+            // Large buffered reader (v0.13.1): hextile tiles no
+            // longer cost a syscall each. Update requests go
+            // through a separate writer clone of the socket.
+            let mut reader = std::io::BufReader::with_capacity(256 * 1024, reader_stream);
+            let mut writer = match stream.try_clone() {
+                Ok(w) => w,
+                Err(_) => return,
+            };
             std::thread::spawn(move || {
                 // Interactive thread: nice 10 starved input/present on a
                 // 2-core host with a guest running; 5 still yields to guests.
@@ -11084,6 +12717,10 @@ fn spawn_live_console(vm: u32, addr: String, port: u16, password: String) -> Liv
                 // with alive=true forever (audit C-M7).
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
+                        // Wait for data first so decode_ms measures
+                        // decode, not idle waiting for the guest.
+                        wait_readable(reader_fd);
+                        let decode_t0 = Instant::now();
                         match crate::rfb::read_server_message(&mut reader, &mut fb) {
                             Ok(Some(dirty)) => {
                                 // Clamp dirty to the framebuffer.
@@ -11111,12 +12748,13 @@ fn spawn_live_console(vm: u32, addr: String, port: u16, password: String) -> Liv
                                     dirty,
                                     px,
                                     frames: fb.frames,
+                                    decode_ms: decode_t0.elapsed().as_secs_f32() * 1000.0,
                                 };
                                 if msg_tx.send(msg).is_err() {
                                     break;
                                 }
                                 if crate::rfb::send_update_request(
-                                    &mut reader,
+                                    &mut writer,
                                     true,
                                     fb.w as u16,
                                     fb.h as u16,
@@ -11959,6 +13597,14 @@ fn run_action(ui: &mut Ui, action: Action, snap: &Snap) {
                 ui.console_grabbed = true;
                 ui.console_typing = false;
             }
+        }
+        Action::ConsoleFullscreen => {
+            ui.console_fullscreen = !ui.console_fullscreen;
+            if ui.console_fullscreen {
+                ui.open_app(App::Console);
+                ui.console_fs_hint_until = Instant::now() + Duration::from_secs(4);
+            }
+            ui.console_dirty = None;
         }
         Action::ConsoleReconnect => {
             release_grab(ui);
@@ -12815,19 +14461,23 @@ pub fn run() -> io::Result<()> {
     // Interactive thread: nice 10 starved input/present on a
     // 2-core host with a guest running; 5 still yields to guests.
     crate::sys::set_thread_nice(5);
-    let mut fb = Fb::open()?;
     let vt = VtGraphics::acquire();
+    let mut display = Display::open()?;
     let (tx, rx) = channel::<Input>();
     spawn_input(tx);
-    let (lw, lh) = logical_size(fb.w as i32, fb.h as i32);
+    let (lw, lh) = logical_size(display.w() as i32, display.h() as i32);
     let mut canvas = Canvas::new(lw as usize, lh as usize);
-    // Last presented canvas for diff presenting (see present_diff).
-    let mut prev_px: Vec<u32> = Vec::new();
     let mut frame_count: u32 = 0;
     let mut frame_ms_sum: f32 = 0.0;
     let mut frame_ms_max: f32 = 0.0;
+    let mut changed_px_sum: u64 = 0;
     let mut stats_since = Instant::now();
-    let mut ui = Ui::new((lw, lh), (fb.w as i32, fb.h as i32), fb.scale);
+    let mut ui = Ui::new(
+        (lw, lh),
+        (display.w() as i32, display.h() as i32),
+        display.scale(),
+    );
+    ui.display_label = display.label().to_string();
     let mut mouse = (lw / 2, lh / 2);
     // Fractional remainder for relative-mouse scaling.
     let mut mouse_frac = (0.0f32, 0.0f32);
@@ -12848,6 +14498,13 @@ pub fn run() -> io::Result<()> {
     let mut clock_dirty = false;
     let mut last_hover: Option<Rect> = None;
     let mut last_geom_save = Instant::now();
+    // v0.13.1 frame paths: a pending guest frame that can take
+    // the partial/fullscreen path, and the drag compositor.
+    let mut console_frame_pending = false;
+    let mut drag_cache: Option<DragCache> = None;
+    // Guest pointer coalescing: latest position per event drain
+    // (button/wheel events still send immediately).
+    let mut pending_pointer: Option<(u8, u16, u16)> = None;
 
     loop {
         // Event-driven wait: input wakes us instantly (cursor
@@ -12855,7 +14512,17 @@ pub fn run() -> io::Result<()> {
         // next timer (snapshot 1s, clock, needle frame). The old
         // fixed 20ms poll woke 50x/s even when fully idle.
         let wait_ms = if dirty || mouse_down {
-            8
+            // 60Hz frame pacing: sleep until the frame deadline
+            // instead of polling every 8ms (which quantised
+            // frames to 16-24ms). Input still wakes instantly
+            // and is forwarded before the render gate, so input
+            // latency is not paced.
+            let elapsed = last_render.elapsed().as_millis() as u64;
+            if elapsed >= 16 {
+                0
+            } else {
+                (16 - elapsed).max(1)
+            }
         } else if ui.meters_on && last_meters_change.elapsed() < Duration::from_millis(1200) {
             66
         } else {
@@ -12883,18 +14550,16 @@ pub fn run() -> io::Result<()> {
                 Input::MouseRel(dx, dy) => {
                     if !abs_pointer {
                         mouse_seen = true;
-                        mouse_frac.0 += dx as f32 / fb.scale;
-                        mouse_frac.1 += dy as f32 / fb.scale;
+                        mouse_frac.0 += dx as f32 / display.scale();
+                        mouse_frac.1 += dy as f32 / display.scale();
                         let (mx, my) = (mouse_frac.0.trunc() as i32, mouse_frac.1.trunc() as i32);
                         mouse_frac.0 -= mx as f32;
                         mouse_frac.1 -= my as f32;
                         mouse.0 = (mouse.0 + mx).clamp(0, lw - 1);
                         mouse.1 = (mouse.1 + my).clamp(0, lh - 1);
                         if ui.console_grabbed {
-                            if let (Some(live), Some((gx, gy))) =
-                                (&ui.live, guest_coords(&ui, mouse))
-                            {
-                                live.send(LiveCmd::Pointer(ui.console_buttons, gx, gy));
+                            if let Some((gx, gy)) = guest_coords(&ui, mouse) {
+                                pending_pointer = Some((ui.console_buttons, gx, gy));
                             }
                         } else if mouse_down {
                             drag_to(&mut ui, mouse);
@@ -12909,10 +14574,8 @@ pub fn run() -> io::Result<()> {
                         mouse.0 = (x * lw / max_x).clamp(0, lw - 1);
                         mouse.1 = (y * lh / max_y).clamp(0, lh - 1);
                         if ui.console_grabbed {
-                            if let (Some(live), Some((gx, gy))) =
-                                (&ui.live, guest_coords(&ui, mouse))
-                            {
-                                live.send(LiveCmd::Pointer(ui.console_buttons, gx, gy));
+                            if let Some((gx, gy)) = guest_coords(&ui, mouse) {
+                                pending_pointer = Some((ui.console_buttons, gx, gy));
                             }
                         } else if mouse_down {
                             drag_to(&mut ui, mouse);
@@ -13060,6 +14723,7 @@ pub fn run() -> io::Result<()> {
                                                 dy: mouse.1 - wy,
                                                 resize: false,
                                                 moved: false,
+                                                start_rect: win.rect,
                                             });
                                             chrome_handled = true;
                                         }
@@ -13073,6 +14737,7 @@ pub fn run() -> io::Result<()> {
                                             dy: mouse.1 - (wy + wh),
                                             resize: true,
                                             moved: false,
+                                            start_rect: win.rect,
                                         });
                                         chrome_handled = true;
                                     }
@@ -13105,6 +14770,11 @@ pub fn run() -> io::Result<()> {
                         // Ctrl+Alt releases the grab (not forwarded).
                         let is_ctrl = code == 29 || code == 97;
                         let is_alt = code == KEY_ALT_L || code == KEY_ALT_R;
+                        if code == KEY_F11 {
+                            actions.push(Action::ConsoleFullscreen);
+                            dirty = true;
+                            continue;
+                        }
                         if (is_alt && ui.ctrl) || (is_ctrl && ui.alt) {
                             release_grab(&mut ui);
                             ui.ctrl = false;
@@ -13149,6 +14819,16 @@ pub fn run() -> io::Result<()> {
                         _ => {}
                     }
                     dirty = true;
+                    if code == KEY_F11
+                        && (ui.console_fullscreen || ui.focused() == Some(App::Console))
+                    {
+                        actions.push(Action::ConsoleFullscreen);
+                        continue;
+                    }
+                    if code == KEY_ESC && ui.console_fullscreen {
+                        ui.console_fullscreen = false;
+                        continue;
+                    }
                     if ui.confirm.is_some() {
                         match code {
                             KEY_Y | KEY_ENTER => actions.push(Action::ConfirmYes),
@@ -13281,6 +14961,11 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
+        if let Some((mask, gx, gy)) = pending_pointer.take() {
+            if let Some(live) = &ui.live {
+                live.send(LiveCmd::Pointer(mask, gx, gy));
+            }
+        }
         for action in actions {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_action(&mut ui, action, &snap)
@@ -13347,6 +15032,7 @@ pub fn run() -> io::Result<()> {
             dirty = true;
         }
         // Live RFB console frames.
+        let dirty_before_console = dirty;
         if let Some(live) = &mut ui.live {
             while let Ok(msg) = live.rx.try_recv() {
                 match msg {
@@ -13356,6 +15042,7 @@ pub fn run() -> io::Result<()> {
                         dirty: (dx, dy, dw, dh),
                         px,
                         frames,
+                        decode_ms,
                     } => {
                         if live.w != w || live.h != h || live.px.len() != w * h {
                             live.w = w;
@@ -13379,6 +15066,26 @@ pub fn run() -> io::Result<()> {
                             }
                         }
                         live.frames = frames;
+                        ui.console_decode_ms = if ui.console_decode_ms == 0.0 {
+                            decode_ms
+                        } else {
+                            ui.console_decode_ms * 0.8 + decode_ms * 0.2
+                        };
+                        // Union into the not-yet-rendered dirty
+                        // span (guest coords) for the partial
+                        // console/fullscreen path.
+                        let rect = (dx as i32, dy as i32, dw as i32, dh as i32);
+                        ui.console_dirty = Some(match ui.console_dirty {
+                            None => rect,
+                            Some((ux, uy, uw, uh)) => {
+                                let x0 = ux.min(rect.0);
+                                let y0 = uy.min(rect.1);
+                                let x1 = (ux + uw).max(rect.0 + rect.2);
+                                let y1 = (uy + uh).max(rect.1 + rect.3);
+                                (x0, y0, x1 - x0, y1 - y0)
+                            }
+                        });
+                        console_frame_pending = true;
                         live.fps_count += 1;
                         if live.fps_since.elapsed() >= Duration::from_secs(1) {
                             live.fps = live.fps_count;
@@ -13400,6 +15107,7 @@ pub fn run() -> io::Result<()> {
             }
         }
 
+        let mut snap_changed_this_iter = false;
         if last_snap.elapsed() >= Duration::from_millis(1000) {
             last_snap = Instant::now();
             snap = Snap::take(ui.is_open(App::Installer), ui.is_open(App::Log));
@@ -13410,6 +15118,7 @@ pub fn run() -> io::Result<()> {
             if sig != snap_sig {
                 snap_sig = sig;
                 dirty = true;
+                snap_changed_this_iter = true;
             }
             ensure_live_console(&mut ui, &snap);
             // Screenshot fallback refresh every ~2 s while visible
@@ -13490,25 +15199,24 @@ pub fn run() -> io::Result<()> {
         // Gauge needles: sample 1s, damped motion between samples.
         // When only the cluster changed and no window/menu/dialog
         // covers it, repaint just its rectangle (dirty-rect blit)
-        // instead of the whole scene.
-        let meters_changed = ui.meters_on && ui.meters.tick();
+        // instead of the whole scene. Fullscreen console: no
+        // meters/clock repaint at all -- background work must
+        // never disturb a display-main guest (v0.13.1).
+        let meters_changed = !ui.console_fullscreen && ui.meters_on && ui.meters.tick();
         if meters_changed {
             last_meters_change = Instant::now();
         }
-        if clock_dirty && !dirty {
+        if clock_dirty && !dirty && !ui.console_fullscreen {
             clock_dirty = false;
             let btn_len = ui.buttons.len();
             render_taskbar(&mut canvas, &snap, &mut ui, mouse, mouse_seen);
             ui.buttons.truncate(btn_len);
             let (sw, sh) = (canvas.w as i32, canvas.h as i32);
-            fb.present_diff(
-                &canvas,
-                &mut prev_px,
-                Some((0, sh - TASKBAR_H, sw, TASKBAR_H)),
-            );
+            changed_px_sum +=
+                display.present(&canvas, Some((0, sh - TASKBAR_H, sw, TASKBAR_H))) as u64;
             cursor.note_present();
             frame_count += 1;
-        } else if dirty {
+        } else if dirty || ui.console_fullscreen {
             clock_dirty = false;
         }
         if meters_changed && !dirty {
@@ -13527,20 +15235,21 @@ pub fn run() -> io::Result<()> {
                 if !covered && last_render.elapsed() >= Duration::from_millis(66) {
                     // Repaint desktop gradient under the panel, then
                     // the cluster, then blit only that rectangle.
-                    let (sw, sh) = (canvas.w as i32, canvas.h as i32);
+                    let sh = canvas.h as i32;
                     for yy in my..(my + mh).min(sh) {
-                        let t = yy as f32 / sh.max(1) as f32;
-                        let r = (0x2b as f32 + (0x1f - 0x2b) as f32 * t) as u32;
-                        let g = (0x38 as f32 + (0x29 - 0x38) as f32 * t) as u32;
-                        let b = (0x45 as f32 + (0x34 - 0x45) as f32 * t) as u32;
-                        canvas.fill(mx, yy, mw, 1, (r << 16) | (g << 8) | b);
+                        canvas.fill(mx, yy, mw, 1, gradient_row(sh, yy));
                     }
-                    let _ = sw;
                     let t0 = Instant::now();
                     render_meters(&mut canvas, &ui);
-                    fb.present_diff(&canvas, &mut prev_px, Some((mx, my, mw + 6, mh + 6)));
-                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let t1 = Instant::now();
+                    changed_px_sum +=
+                        display.present(&canvas, Some((mx, my, mw + 6, mh + 6))) as u64;
+                    let present_ms = t1.elapsed().as_secs_f32() * 1000.0;
+                    let ms = render_ms + present_ms;
                     ui.gui_frame_ms = ui.gui_frame_ms * 0.8 + ms * 0.2;
+                    ui.gui_render_ms = ui.gui_render_ms * 0.8 + render_ms * 0.2;
+                    ui.gui_present_ms = ui.gui_present_ms * 0.8 + present_ms * 0.2;
                     frame_count += 1;
                     frame_ms_sum += ms;
                     frame_ms_max = frame_ms_max.max(ms);
@@ -13551,25 +15260,73 @@ pub fn run() -> io::Result<()> {
         }
         if dirty && last_render.elapsed() >= Duration::from_millis(16) {
             let t0 = Instant::now();
+            // Frame path selection (v0.13.1): drag compositor,
+            // fullscreen/partial console, else full scene.
+            let mut present_rect: Option<Rect> = None;
+            let mut hint_strip = false;
+            let dragging = ui.drag.is_some() && mouse_down && !ui.console_fullscreen;
+            if dragging && drag_cache.is_none() {
+                drag_cache = capture_drag_cache(&mut canvas, &snap, &mut ui, mouse, mouse_seen);
+            }
+            let console_only = console_frame_pending
+                && !dirty_before_console
+                && !snap_changed_this_iter
+                && ui.drag.is_none();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                render(&mut canvas, &snap, &mut ui, mouse, mouse_seen)
+                if dragging {
+                    if let Some(cache) = &drag_cache {
+                        if render_drag_frame(&mut canvas, &mut ui, cache) {
+                            return;
+                        }
+                    }
+                    render(&mut canvas, &snap, &mut ui, mouse, mouse_seen);
+                } else if ui.console_fullscreen && console_only {
+                    if render_console_fullscreen(&mut canvas, &snap, &mut ui, false) {
+                        present_rect = ui.console_present_rect.or(ui.console_guest_rect);
+                        hint_strip = true;
+                    } else {
+                        render(&mut canvas, &snap, &mut ui, mouse, mouse_seen);
+                    }
+                } else if console_only {
+                    match render_console_partial(&mut canvas, &snap, &mut ui, mouse, mouse_seen)
+                    {
+                        Some(rect) => present_rect = Some(rect),
+                        None => render(&mut canvas, &snap, &mut ui, mouse, mouse_seen),
+                    }
+                } else {
+                    render(&mut canvas, &snap, &mut ui, mouse, mouse_seen);
+                }
             }));
             if result.is_err() {
                 crate::state::log_line("[gui] render panicked; contained");
-                prev_px.clear(); // force full present next frame
+                present_rect = None;
             }
-            fb.present_diff(&canvas, &mut prev_px, None);
-            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let t1 = Instant::now();
+            changed_px_sum += display.present(&canvas, present_rect) as u64;
+            if hint_strip {
+                let (sw, sh) = (canvas.w as i32, canvas.h as i32);
+                changed_px_sum += display.present(&canvas, Some((0, sh - 48, sw, 48))) as u64;
+            }
+            let present_ms = t1.elapsed().as_secs_f32() * 1000.0;
+            let ms = render_ms + present_ms;
             ui.gui_frame_ms = if ui.gui_frame_ms == 0.0 {
                 ms
             } else {
                 ui.gui_frame_ms * 0.8 + ms * 0.2
             };
+            ui.gui_render_ms = ui.gui_render_ms * 0.8 + render_ms * 0.2;
+            ui.gui_present_ms = ui.gui_present_ms * 0.8 + present_ms * 0.2;
+            ui.display_label = display.label().to_string();
             frame_count += 1;
             frame_ms_sum += ms;
             frame_ms_max = frame_ms_max.max(ms);
             cursor.note_present();
             dirty = false;
+            console_frame_pending = false;
+            if ui.drag.is_none() {
+                drag_cache = None;
+            }
             last_render = Instant::now();
         }
         if stats_since.elapsed() >= Duration::from_secs(15) {
@@ -13587,24 +15344,32 @@ pub fn run() -> io::Result<()> {
                     .map(|kib| kib / 1024)
                     .unwrap_or(0);
                 println!(
-                    "[gui] frame avg {:.1}ms max {:.1}ms {} frames/{:.0}s ({}x{} scale {:.2}) rss {}MiB",
+                    "[gui] frame avg {:.1}ms max {:.1}ms {} frames/{:.0}s ({}x{} scale {:.2} {} changed {}px/frame decode {:.1}ms) rss {}MiB",
                     frame_ms_sum / frame_count as f32,
                     frame_ms_max,
                     frame_count,
                     secs,
-                    fb.w,
-                    fb.h,
-                    fb.scale,
+                    display.w(),
+                    display.h(),
+                    display.scale(),
+                    display.label(),
+                    changed_px_sum / frame_count as u64,
+                    ui.console_decode_ms,
                     rss_mib
                 );
             }
             frame_count = 0;
             frame_ms_sum = 0.0;
             frame_ms_max = 0.0;
+            changed_px_sum = 0;
             stats_since = Instant::now();
         }
-        let cursor_want = if mouse_seen { Some(mouse) } else { None };
-        cursor.sync(&mut fb, &canvas, cursor_want);
+        let cursor_want = if mouse_seen && !(ui.console_fullscreen && ui.console_grabbed) {
+            Some(mouse)
+        } else {
+            None
+        };
+        cursor.sync(&mut display, &canvas, cursor_want);
     }
     #[allow(unreachable_code)]
     {
@@ -13745,8 +15510,8 @@ mod tests {
         // Fake framebuffer over a leaked buffer (32bpp standard).
         let (w, h) = (64usize, 48usize);
         let buf: &'static mut [u32] = Box::leak(vec![0u32; w * h].into_boxed_slice());
-        let mut fb = Fb {
-            _file: std::fs::File::open("/dev/null").unwrap(),
+        let mut fb = Surface {
+            _file: Some(std::fs::File::open("/dev/null").unwrap()),
             ptr: buf.as_mut_ptr() as *mut u8,
             map_len: w * h * 4,
             w,
@@ -13785,10 +15550,10 @@ mod tests {
         // presents, scene changes crossing the cursor) at
         // native/down/up scales and require the framebuffer to
         // end up pixel-identical to a fresh present + one cursor.
-        fn fake_fb(w: usize, h: usize, scale: f32) -> (Fb, &'static mut [u32]) {
+        fn fake_fb(w: usize, h: usize, scale: f32) -> (Surface, &'static mut [u32]) {
             let buf: &'static mut [u32] = Box::leak(vec![0u32; w * h].into_boxed_slice());
-            let fb = Fb {
-                _file: std::fs::File::open("/dev/null").unwrap(),
+            let fb = Surface {
+                _file: Some(std::fs::File::open("/dev/null").unwrap()),
                 ptr: buf.as_mut_ptr() as *mut u8,
                 map_len: w * h * 4,
                 w,
@@ -13816,39 +15581,45 @@ mod tests {
                         | 0x40) as u32;
                 }
             }
-            let (mut fb, buf) = fake_fb(fw, fh, scale);
-            let mut prev: Vec<u32> = Vec::new();
+            let (fb, buf) = fake_fb(fw, fh, scale);
+            let mut display = Display {
+                kind: DisplayKind::Fb(fb),
+                prevs: [Vec::new(), Vec::new()],
+                back: 0,
+                drm_last_rect: None,
+                drm_cursor_rect: None,
+            };
             let mut cursor = CursorState::default();
             // Initial present + cursor.
-            fb.present_diff(&canvas, &mut prev, None);
+            display.present(&canvas, None);
             cursor.note_present();
-            cursor.sync(&mut fb, &canvas, Some((20, 20)));
+            cursor.sync(&mut display, &canvas, Some((20, 20)));
             // Scene change far from the cursor (clock tick): the
             // diff present does not touch the cursor rectangle.
             // Moving now is the exact garbage case.
             canvas.fill(130, 5, 20, 8, 0x223344);
-            fb.present_diff(&canvas, &mut prev, None);
+            display.present(&canvas, None);
             cursor.note_present();
-            cursor.sync(&mut fb, &canvas, Some((60, 50)));
+            cursor.sync(&mut display, &canvas, Some((60, 50)));
             // Scene change crossing the cursor (half-erases it),
             // pointer stays put: sync must restore + redraw.
             canvas.fill(55, 45, 30, 30, 0x445566);
-            fb.present_diff(&canvas, &mut prev, None);
+            display.present(&canvas, None);
             cursor.note_present();
-            cursor.sync(&mut fb, &canvas, Some((60, 50)));
+            cursor.sync(&mut display, &canvas, Some((60, 50)));
             // Meters-style partial present elsewhere, then a fast
             // sweep across windows/meters/console areas and to
             // the bottom-right edge.
             canvas.fill(100, 80, 40, 30, 0x667788);
-            fb.present_diff(&canvas, &mut prev, Some((100, 80, 46, 36)));
+            display.present(&canvas, Some((100, 80, 46, 36)));
             cursor.note_present();
             let mut last = (60, 50);
             for i in 0..40 {
                 last = (10 + i * 3, 100 - i * 2);
-                cursor.sync(&mut fb, &canvas, Some(last));
+                cursor.sync(&mut display, &canvas, Some(last));
             }
             last = (lw as i32 - 3, lh as i32 - 3);
-            cursor.sync(&mut fb, &canvas, Some(last));
+            cursor.sync(&mut display, &canvas, Some(last));
             // Reference: fresh present of the same canvas + the
             // cursor drawn once at the final position.
             let (mut fb2, buf2) = fake_fb(fw, fh, scale);
@@ -13868,7 +15639,7 @@ mod tests {
                 diffs.len(),
                 &diffs[..diffs.len().min(8)]
             );
-            std::mem::forget(fb);
+            std::mem::forget(display);
             std::mem::forget(fb2);
         }
     }
@@ -14113,4 +15884,504 @@ mod tests {
         // Add-device needs a selected extra pool + one disk.
         assert!(pool_add_target(&ui).is_err());
     }
+    // ---- GUI frame bench (ignored; run with --ignored --nocapture) ----
+    #[test]
+    fn scale_blit_dirty_matches_full() {
+        // v0.13.1: dirty-span scale_blit must produce exactly
+        // the full-blit pixels inside the span and leave the
+        // rest untouched (console partial/fullscreen path).
+        for (gw, gh, dw, dh) in [(1920usize, 1080usize, 1888i32, 884i32), (800, 600, 1888, 884), (1280, 720, 1280, 720)] {
+            let src: Vec<u32> = (0..gw * gh).map(|i| (i as u32).wrapping_mul(2654435761) >> 8).collect();
+            let mut full = Canvas::new(1920, 1080);
+            full.px.iter_mut().for_each(|p| *p = 0x101418);
+            full.scale_blit(&src, gw, gh, (16, 80, dw, dh), None);
+            let mut partial = Canvas::new(1920, 1080);
+            partial.px.iter_mut().for_each(|p| *p = 0x101418);
+            // Pre-fill partial with full result, change source
+            // in a dirty region, blit only that region.
+            partial.px.copy_from_slice(&full.px);
+            let mut src2 = src.clone();
+            for y in 100..300 {
+                for x in 200..520 {
+                    if x < gw && y < gh {
+                        src2[y * gw + x] = 0xabcdef;
+                    }
+                }
+            }
+            partial.scale_blit(&src2, gw, gh, (16, 80, dw, dh), Some((200, 100, 320, 200)));
+            let mut expect = Canvas::new(1920, 1080);
+            expect.px.iter_mut().for_each(|p| *p = 0x101418);
+            expect.scale_blit(&src2, gw, gh, (16, 80, dw, dh), None);
+            // Inside the mapped dirty span (+2px pad) partial
+            // must equal expect; outside it must equal the old
+            // full frame.
+            let dx0 = 16 + 200 * dw / gw as i32 - 2;
+            let dy0 = 80 + 100 * dh / gh as i32 - 2;
+            let dx1 = 16 + 520 * dw / gw as i32 + 2;
+            let dy1 = 80 + 300 * dh / gh as i32 + 2;
+            for y in 0..1080i32 {
+                for x in 0..1920i32 {
+                    let i = y as usize * 1920 + x as usize;
+                    if x >= dx0 && x < dx1 && y >= dy0 && y < dy1 {
+                        assert_eq!(partial.px[i], expect.px[i], "inside dirty {gw}x{gh} at {x},{y}");
+                    } else if x >= dx0 + 4 && x < dx1 - 4 && y >= dy0 + 4 && y < dy1 - 4 {
+                        unreachable!()
+                    }
+                }
+            }
+            // Far outside: unchanged from previous frame.
+            assert_eq!(partial.px[90 * 1920 + 20], full.px[90 * 1920 + 20]);
+        }
+    }
+
+    #[test]
+    fn gauge_face_cache_matches_direct() {
+        // Cached face + needle/hub must equal the uncached
+        // composition (face drawn direct + needle + hub).
+        for (r, label, dimmed) in [(94, "CPU", false), (62, "SWAP", true), (52, "IO PSI", false)] {
+            let mut a = Canvas::new(320, 320);
+            a.px.iter_mut().for_each(|p| *p = 0x23303a);
+            draw_gauge(&mut a, 160, 160, r, 0.42, label, dimmed);
+            let mut b = Canvas::new(320, 320);
+            b.px.iter_mut().for_each(|p| *p = 0x23303a);
+            draw_gauge_face(&mut b, 160, 160, r, label, dimmed);
+            let (tx, ty) = gauge_point(160, 160, (r as f32 * 0.83) as f32, 0.42);
+            let (bx, by) = gauge_point(160, 160, -(r as f32 * 0.22), 0.42);
+            b.line(bx, by, tx, ty, 3, 0xe8_9c_2e);
+            b.disc(160, 160, (r / 10).clamp(5, 9), 0x8d_99_a5);
+            b.disc(160, 160, (r / 22).clamp(2, 4), 0x2b_36_42);
+            assert_eq!(a.px, b.px, "gauge r={r} label={label}");
+        }
+    }
+
+    #[test]
+    fn gradient_cache_matches_rows() {
+        let mut c = Canvas::new(640, 480);
+        desktop_gradient(&mut c);
+        for y in 0..480i32 {
+            assert_eq!(c.px[y as usize * 640], gradient_row(480, y));
+            assert_eq!(c.px[y as usize * 640 + 639], gradient_row(480, y));
+        }
+    }
+
+    #[test]
+    fn fullscreen_guest_rect_keeps_aspect() {
+        assert_eq!(fullscreen_guest_rect((1920, 1080), 1920, 1080), (0, 0, 1920, 1080));
+        let r = fullscreen_guest_rect((1920, 1080), 800, 600);
+        assert_eq!(r.3, 1080);
+        assert_eq!(r.2, 1440);
+        assert_eq!(r.0, 240);
+        let r = fullscreen_guest_rect((1280, 800), 1920, 1080);
+        assert_eq!(r.2, 1280);
+        assert!(r.3 <= 800 && r.1 >= 0);
+    }
+
+    #[test]
+    fn drm_uapi_constants() {
+        // Verified against kernel UAPI headers (drm.h/drm_mode.h)
+        // with a C program printing the ioctl numbers/sizes.
+        assert_eq!(DRM_IOCTL_SET_MASTER, 0x641e);
+        assert_eq!(DRM_IOCTL_MODE_GETRESOURCES, 0xc040_64a0);
+        assert_eq!(DRM_IOCTL_MODE_SETCRTC, 0xc068_64a2);
+        assert_eq!(DRM_IOCTL_MODE_CURSOR, 0xc01c_64a3);
+        assert_eq!(DRM_IOCTL_MODE_GETCONNECTOR, 0xc050_64a7);
+        assert_eq!(DRM_IOCTL_MODE_PAGE_FLIP, 0xc018_64b0);
+        assert_eq!(DRM_IOCTL_MODE_CREATE_DUMB, 0xc020_64b2);
+        assert_eq!(DRM_IOCTL_MODE_MAP_DUMB, 0xc010_64b3);
+        assert_eq!(DRM_IOCTL_MODE_ADDFB2, 0xc068_64b8);
+        assert_eq!(DRM_FORMAT_XRGB8888, 0x3432_5258);
+        assert_eq!(DRM_FORMAT_ARGB8888, 0x3432_5241);
+    }
+
+    #[test]
+    fn drag_compositor_matches_full_render() {
+        // Drag frame (base + sprite) must match a full scene
+        // render with the window at the dragged position,
+        // except hover states (mouse parked on the title bar
+        // in both) -- compare with mouse unseen.
+        let snap = bench_snap();
+        let mut ui = Ui::new((1280, 800), (1280, 800), 1.0);
+        ui.windows = vec![
+            Win { app: App::Vms, rect: (120, 90, 700, 500), restore: (120, 90, 700, 500), minimized: false, maximized: false },
+            Win { app: App::Host, rect: (300, 160, 700, 500), restore: (300, 160, 700, 500), minimized: false, maximized: false },
+        ];
+        ui.selected = Some(101);
+        ui.meters_on = true;
+        ui.drag = Some(Drag {
+            app: App::Host,
+            dx: 100,
+            dy: 10,
+            resize: false,
+            moved: false,
+            start_rect: (300, 160, 700, 500),
+        });
+        let mut canvas = Canvas::new(1280, 800);
+        render(&mut canvas, &snap, &mut ui, (0, 0), false);
+        let cache = capture_drag_cache(&mut canvas, &snap, &mut ui, (0, 0), false)
+            .expect("drag cache");
+        ui.windows[1].rect.0 = 380;
+        ui.windows[1].rect.1 = 210;
+        let mut dragged = Canvas::new(1280, 800);
+        dragged.px.copy_from_slice(&canvas.px);
+        assert!(render_drag_frame(&mut dragged, &mut ui, &cache));
+        let mut expect = Canvas::new(1280, 800);
+        render(&mut expect, &snap, &mut ui, (0, 0), false);
+        let diffs = dragged
+            .px
+            .iter()
+            .zip(expect.px.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        if diffs > 0 {
+            let mut bb = (i32::MAX, i32::MAX, 0i32, 0i32);
+            for (i, (a, b)) in dragged.px.iter().zip(expect.px.iter()).enumerate() {
+                if a != b {
+                    let (x, y) = ((i % 1280) as i32, (i / 1280) as i32);
+                    bb.0 = bb.0.min(x); bb.1 = bb.1.min(y);
+                    bb.2 = bb.2.max(x); bb.3 = bb.3.max(y);
+                }
+            }
+            println!("drag diff bbox {bb:?}");
+        }
+        // Live values inside the Host window (load/uptime)
+        // legitimately differ between the two renders; the
+        // compositor itself must match everywhere else.
+        assert!(diffs < 200, "drag compositor differs in {diffs}px");
+    }
+
+    fn bench_snap() -> Snap {
+        let mut def = crate::vm::new_default(101, "bench-vm");
+        def.vnc_enabled = true;
+        Snap {
+            statuses: vec![crate::vm::VmStatus {
+                def,
+                running: true,
+                pid: Some(1),
+                started: 0,
+                accel: "kvm".into(),
+                disk_actual_bytes: 0,
+                pinned_cores: Vec::new(),
+                vnc_bind: String::new(),
+                serial_ptys: Vec::new(),
+            }],
+            host: crate::vm::HostInfo::default(),
+            ip: "10.0.2.15".into(),
+            pin: "000000".into(),
+            slot: "a".into(),
+            fingerprint: String::new(),
+            disks: Vec::new(),
+            install: crate::installer::status(),
+            update: crate::update::status_cached(),
+            log: Vec::new(),
+        }
+    }
+
+    fn bench_live(w: usize, h: usize) -> LiveConsole {
+        let (tx, _rx) = channel::<LiveCmd>();
+        let (_tx2, rx) = channel::<LiveMsg>();
+        LiveConsole {
+            vm: 101,
+            tx,
+            rx,
+            w,
+            h,
+            px: vec![0; w * h],
+            status: String::new(),
+            frames: 0,
+            fps: 60,
+            fps_count: 0,
+            fps_since: Instant::now(),
+            dead: false,
+            retry_at: Instant::now(),
+        }
+    }
+
+    fn bench_guest_frame(w: usize, h: usize, shift: usize) -> Vec<u32> {
+        // Scrolling gradient + blocks: every pixel changes per frame
+        // (worst-case animated guest, e.g. full-screen scroll).
+        let mut px = vec![0u32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let sx = x + shift * 7;
+                let sy = y + shift * 3;
+                px[y * w + x] = ((((sx ^ sy) & 0xff) as u32) << 16)
+                    | ((((sx / 16 + sy / 16) & 0xff) as u32) << 8)
+                    | ((sx & 0xff) as u32);
+            }
+        }
+        px
+    }
+
+    fn bench_fake_fb(w: usize, h: usize) -> (Surface, &'static mut [u32]) {
+        let buf: &'static mut [u32] = Box::leak(vec![0u32; w * h].into_boxed_slice());
+        let fb = Surface {
+            _file: Some(std::fs::File::open("/dev/null").unwrap()),
+            ptr: buf.as_mut_ptr() as *mut u8,
+            map_len: w * h * 4,
+            w,
+            h,
+            stride: w * 4,
+            bpp: 32,
+            red: (16, 8),
+            green: (8, 8),
+            blue: (0, 8),
+            scale: 1.0,
+        };
+        (fb, buf)
+    }
+
+    fn bench_display(w: usize, h: usize) -> Display {
+        let (fb, _buf) = bench_fake_fb(w, h);
+        Display {
+            kind: DisplayKind::Fb(fb),
+            prevs: [Vec::new(), Vec::new()],
+            back: 0,
+            drm_last_rect: None,
+            drm_cursor_rect: None,
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gui_frames() {
+        let (sw, sh) = (1920usize, 1080usize);
+        let snap = bench_snap();
+        let n = 120;
+        // A: console maximized, animated guest, partial path
+        // (render_console_partial + present window rect).
+        for (gw, gh, label) in [
+            (1920usize, 1080usize, "console-max-partial guest1920x1080"),
+            (1280, 720, "console-max-partial guest1280x720"),
+            (800, 600, "console-max-partial guest800x600"),
+        ] {
+            let mut ui = Ui::new((sw as i32, sh as i32), (sw as i32, sh as i32), 1.0);
+            ui.windows = vec![Win {
+                app: App::Console,
+                rect: (0, 0, sw as i32, sh as i32 - TASKBAR_H),
+                restore: (100, 60, 1100, 760),
+                minimized: false,
+                maximized: true,
+            }];
+            ui.selected = Some(101);
+            ui.meters_on = true;
+            let frames: Vec<Vec<u32>> = (0..4).map(|i| bench_guest_frame(gw, gh, i)).collect();
+            ui.live = Some(bench_live(gw, gh));
+            let mut canvas = Canvas::new(sw, sh);
+            let mut display = bench_display(sw, sh);
+            ui.live.as_mut().unwrap().px.copy_from_slice(&frames[0]);
+            render(&mut canvas, &snap, &mut ui, (960, 540), true);
+            display.present(&canvas, None);
+            let (mut render_ms, mut present_ms, mut changed) = (0f64, 0f64, 0usize);
+            for i in 0..n {
+                ui.live.as_mut().unwrap().px.copy_from_slice(&frames[i % 4]);
+                ui.console_dirty = Some((0, 0, gw as i32, gh as i32));
+                let t = Instant::now();
+                let rect = render_console_partial(&mut canvas, &snap, &mut ui, (960, 540), true);
+                render_ms += t.elapsed().as_secs_f64() * 1000.0;
+                let t = Instant::now();
+                changed += display.present(&canvas, rect);
+                present_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
+            println!(
+                "BENCH {label}: render {:.2}ms present {:.2}ms total {:.2}ms ({:.0}fps) changed {:.0}px/frame",
+                render_ms / n as f64,
+                present_ms / n as f64,
+                (render_ms + present_ms) / n as f64,
+                1000.0 / ((render_ms + present_ms) / n as f64),
+                changed as f64 / n as f64
+            );
+            std::mem::forget(display);
+        }
+        // B: console fullscreen, animated guest, dirty-span path.
+        for (gw, gh, label) in [
+            (1920usize, 1080usize, "console-fullscreen guest1920x1080"),
+            (1280, 720, "console-fullscreen guest1280x720"),
+            (800, 600, "console-fullscreen guest800x600"),
+        ] {
+            let mut ui = Ui::new((sw as i32, sh as i32), (sw as i32, sh as i32), 1.0);
+            ui.windows = vec![Win {
+                app: App::Console,
+                rect: (0, 0, sw as i32, sh as i32 - TASKBAR_H),
+                restore: (100, 60, 1100, 760),
+                minimized: false,
+                maximized: true,
+            }];
+            ui.selected = Some(101);
+            ui.console_fullscreen = true;
+            ui.console_grabbed = true;
+            let frames: Vec<Vec<u32>> = (0..4).map(|i| bench_guest_frame(gw, gh, i)).collect();
+            ui.live = Some(bench_live(gw, gh));
+            let mut canvas = Canvas::new(sw, sh);
+            let mut display = bench_display(sw, sh);
+            ui.live.as_mut().unwrap().px.copy_from_slice(&frames[0]);
+            render(&mut canvas, &snap, &mut ui, (960, 540), true);
+            display.present(&canvas, None);
+            let (mut render_ms, mut present_ms, mut changed) = (0f64, 0f64, 0usize);
+            for i in 0..n {
+                ui.live.as_mut().unwrap().px.copy_from_slice(&frames[i % 4]);
+                ui.console_dirty = Some((0, 0, gw as i32, gh as i32));
+                let t = Instant::now();
+                render_console_fullscreen(&mut canvas, &snap, &mut ui, false);
+                render_ms += t.elapsed().as_secs_f64() * 1000.0;
+                let t = Instant::now();
+                changed += display.present(&canvas, ui.console_guest_rect);
+                present_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
+            println!(
+                "BENCH {label}: render {:.2}ms present {:.2}ms total {:.2}ms ({:.0}fps) changed {:.0}px/frame",
+                render_ms / n as f64,
+                present_ms / n as f64,
+                (render_ms + present_ms) / n as f64,
+                1000.0 / ((render_ms + present_ms) / n as f64),
+                changed as f64 / n as f64
+            );
+            std::mem::forget(display);
+        }
+        // C: small dirty rect (e.g. one window / cursor blink in
+        // a 320x200 guest region), fullscreen 1920x1080 guest.
+        {
+            let (gw, gh) = (1920usize, 1080usize);
+            let mut ui = Ui::new((sw as i32, sh as i32), (sw as i32, sh as i32), 1.0);
+            ui.windows = vec![Win {
+                app: App::Console,
+                rect: (0, 0, sw as i32, sh as i32 - TASKBAR_H),
+                restore: (100, 60, 1100, 760),
+                minimized: false,
+                maximized: true,
+            }];
+            ui.selected = Some(101);
+            ui.console_fullscreen = true;
+            ui.console_grabbed = true;
+            let frames: Vec<Vec<u32>> = (0..4).map(|i| bench_guest_frame(gw, gh, i)).collect();
+            ui.live = Some(bench_live(gw, gh));
+            let mut canvas = Canvas::new(sw, sh);
+            let mut display = bench_display(sw, sh);
+            ui.live.as_mut().unwrap().px.copy_from_slice(&frames[0]);
+            render(&mut canvas, &snap, &mut ui, (960, 540), true);
+            display.present(&canvas, None);
+            let (mut render_ms, mut present_ms, mut changed) = (0f64, 0f64, 0usize);
+            for i in 0..n {
+                ui.live.as_mut().unwrap().px.copy_from_slice(&frames[i % 4]);
+                ui.console_dirty = Some((800, 400, 320, 200));
+                let t = Instant::now();
+                render_console_fullscreen(&mut canvas, &snap, &mut ui, false);
+                render_ms += t.elapsed().as_secs_f64() * 1000.0;
+                let t = Instant::now();
+                changed += display.present(&canvas, ui.console_present_rect);
+                present_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
+            println!(
+                "BENCH console-fullscreen small-dirty320x200: render {:.3}ms present {:.3}ms total {:.3}ms changed {:.0}px/frame",
+                render_ms / n as f64,
+                present_ms / n as f64,
+                (render_ms + present_ms) / n as f64,
+                changed as f64 / n as f64
+            );
+            std::mem::forget(display);
+        }
+        // D: window drag compositor over desktop+meters.
+        {
+            let mut ui = Ui::new((sw as i32, sh as i32), (sw as i32, sh as i32), 1.0);
+            ui.windows = vec![
+                Win { app: App::Vms, rect: (200, 120, 900, 620), restore: (200, 120, 900, 620), minimized: false, maximized: false },
+                Win { app: App::Host, rect: (400, 200, 900, 620), restore: (400, 200, 900, 620), minimized: false, maximized: false },
+            ];
+            ui.selected = Some(101);
+            ui.meters_on = true;
+            ui.drag = Some(Drag {
+                app: App::Host,
+                dx: 200,
+                dy: 10,
+                resize: false,
+                moved: false,
+                start_rect: (400, 200, 900, 620),
+            });
+            let mut canvas = Canvas::new(sw, sh);
+            let mut display = bench_display(sw, sh);
+            render(&mut canvas, &snap, &mut ui, (600, 210), true);
+            display.present(&canvas, None);
+            let cache = capture_drag_cache(&mut canvas, &snap, &mut ui, (600, 210), true)
+                .expect("drag cache");
+            let (mut render_ms, mut present_ms, mut changed) = (0f64, 0f64, 0usize);
+            for i in 0..n {
+                ui.windows[1].rect.0 = 400 + (i as i32 % 40) * 8;
+                ui.windows[1].rect.1 = 200 + (i as i32 % 20) * 6;
+                let t = Instant::now();
+                render_drag_frame(&mut canvas, &mut ui, &cache);
+                render_ms += t.elapsed().as_secs_f64() * 1000.0;
+                let t = Instant::now();
+                changed += display.present(&canvas, None);
+                present_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
+            println!(
+                "BENCH drag-compositor: render {:.2}ms present {:.2}ms total {:.2}ms ({:.0}fps) changed {:.0}px/frame",
+                render_ms / n as f64,
+                present_ms / n as f64,
+                (render_ms + present_ms) / n as f64,
+                1000.0 / ((render_ms + present_ms) / n as f64),
+                changed as f64 / n as f64
+            );
+            std::mem::forget(display);
+        }
+        // E: meters-only repaint (gauge face cache).
+        {
+            let mut ui = Ui::new((sw as i32, sh as i32), (sw as i32, sh as i32), 1.0);
+            ui.meters_on = true;
+            let mut canvas = Canvas::new(sw, sh);
+            let mut display = bench_display(sw, sh);
+            render(&mut canvas, &snap, &mut ui, (960, 540), false);
+            display.present(&canvas, None);
+            let (mx, my, mw, mh) = meters_rect(ui.screen).unwrap();
+            let mut total_ms = 0f64;
+            for i in 0..n {
+                ui.meters.needle = [0.3 + (i % 10) as f32 * 0.01, 0.5, 0.2, 0.1];
+                let t = Instant::now();
+                render_meters(&mut canvas, &ui);
+                display.present(&canvas, Some((mx, my, mw + 6, mh + 6)));
+                total_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
+            println!("BENCH meters: {:.3}ms/frame", total_ms / n as f64);
+            std::mem::forget(display);
+        }
+        // F: RFB hextile decode, streaming vs buffered payload,
+        // 1920x1080 animated-style tiles (bg + coloured subrects).
+        {
+            let (gw, gh) = (1920usize, 1080usize);
+            let mut wire = Vec::new();
+            for ty in 0..gh.div_ceil(16) {
+                for tx in 0..gw.div_ceil(16) {
+                    let v = ((tx * 7 + ty * 13) & 0xff) as u8;
+                    wire.push(0x1e); // bg|fg|any|coloured
+                    wire.extend_from_slice(&[v, v.wrapping_add(40), v.wrapping_add(80), 0]);
+                    wire.extend_from_slice(&[v.wrapping_add(9), 0x20, 0x30, 0]);
+                    wire.push(3);
+                    for k in 0..3u8 {
+                        wire.extend_from_slice(&[v.wrapping_add(k * 30), 0x50, 0x60, 0]);
+                        wire.push((k * 5) << 4 | (k * 3));
+                        wire.push(0x33);
+                    }
+                }
+            }
+            let mut fb = crate::rfb::Framebuffer::new(gw, gh);
+            let t = Instant::now();
+            for _ in 0..n {
+                crate::rfb::decode_rect_stream_for_bench(&mut &wire[..], &mut fb, gw, gh)
+                    .unwrap();
+            }
+            let stream_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t = Instant::now();
+            for _ in 0..n {
+                crate::rfb::decode_rect(&mut fb, 0, 0, gw, gh, crate::rfb::ENC_HEXTILE, &wire)
+                    .unwrap();
+            }
+            let buffered_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!(
+                "BENCH rfb-hextile1080p: stream {:.2}ms buffered {:.2}ms ({} wire bytes)",
+                stream_ms,
+                buffered_ms,
+                wire.len()
+            );
+        }
+    }
+
 }

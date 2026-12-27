@@ -130,7 +130,7 @@ def main():
         measure(qemu.pid, 10, "window drag", drag)
         time.sleep(16)  # let a [gui] stats line land
         for line in serial().splitlines():
-            if "[gui] frame" in line or "ui-scale" in line:
+            if "[gui] frame" in line or "ui-scale" in line or "[gui] display" in line or "DRM" in line:
                 print("serial:", line.strip(), flush=True)
     finally:
         qemu.kill()

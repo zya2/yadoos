@@ -442,11 +442,30 @@ impl Framebuffer {
     }
 
     fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        // Clip once, then row-slice fills (hextile is mostly
+        // solid tiles; per-pixel stores were the decode cost).
+        let x1 = (x + w).min(self.w);
+        if x >= x1 {
+            return;
+        }
         for yy in y..(y + h).min(self.h) {
             let row = yy * self.w;
-            for xx in x..(x + w).min(self.w) {
-                self.px[row + xx] = color;
-            }
+            self.px[row + x..row + x1].fill(color);
+        }
+    }
+
+    /// Write one row of B,G,R,x wire pixels starting at (x, y),
+    /// clipped to the framebuffer. `data` is exactly the row's
+    /// wire bytes (4 per pixel).
+    fn write_wire_row(&mut self, x: usize, y: usize, data: &[u8]) {
+        if y >= self.h || x >= self.w {
+            return;
+        }
+        let n = (data.len() / 4).min(self.w - x);
+        let row = y * self.w + x;
+        for (i, px) in data[..n * 4].chunks_exact(4).enumerate() {
+            self.px[row + i] =
+                ((px[2] as u32) << 16) | ((px[1] as u32) << 8) | px[0] as u32;
         }
     }
 }
@@ -487,12 +506,8 @@ pub fn decode_rect(
             if data.len() < w * h * 4 {
                 return Err("Raw矩形が短すぎます".into());
             }
-            let mut pos = 0;
             for yy in 0..h {
-                for xx in 0..w {
-                    let c = read_pixel(data, &mut pos).ok_or("Raw矩形が短すぎます")?;
-                    fb.set_px(x + xx, y + yy, c);
-                }
+                fb.write_wire_row(x, y + yy, &data[yy * w * 4..(yy + 1) * w * 4]);
             }
             Ok(())
         }
@@ -502,20 +517,7 @@ pub fn decode_rect(
             }
             let sx = u16::from_be_bytes(data[0..2].try_into().unwrap()) as usize;
             let sy = u16::from_be_bytes(data[2..4].try_into().unwrap()) as usize;
-            // Copy via a snapshot so overlapping copies are correct.
-            let mut tmp = vec![0u32; w * h];
-            for yy in 0..h {
-                for xx in 0..w {
-                    if sx + xx < fb.w && sy + yy < fb.h {
-                        tmp[yy * w + xx] = fb.px[(sy + yy) * fb.w + sx + xx];
-                    }
-                }
-            }
-            for yy in 0..h {
-                for xx in 0..w {
-                    fb.set_px(x + xx, y + yy, tmp[yy * w + xx]);
-                }
-            }
+            copy_rect(fb, sx, sy, x, y, w, h);
             Ok(())
         }
         ENC_HEXTILE => decode_hextile(fb, x, y, w, h, data),
@@ -532,6 +534,42 @@ pub fn decode_rect(
             Ok(())
         }
         other => Err(format!("未対応のVNCエンコーディングです: {other}")),
+    }
+}
+
+/// CopyRect with correct overlap semantics. Row copies via
+/// copy_within when source/dest rows are the same band; a
+/// snapshot only when the rectangles actually overlap (scroll
+/// regions usually do, but only by a few rows).
+fn copy_rect(fb: &mut Framebuffer, sx: usize, sy: usize, x: usize, y: usize, w: usize, h: usize) {
+    let overlap = sx < x + w && x < sx + w && sy < y + h && y < sy + h;
+    if overlap {
+        // Snapshot only the clipped source.
+        let sw = w.min(fb.w.saturating_sub(sx));
+        let sh = h.min(fb.h.saturating_sub(sy));
+        let mut tmp = vec![0u32; sw * sh];
+        for yy in 0..sh {
+            tmp[yy * sw..(yy + 1) * sw]
+                .copy_from_slice(&fb.px[(sy + yy) * fb.w + sx..(sy + yy) * fb.w + sx + sw]);
+        }
+        for yy in 0..sh {
+            if y + yy >= fb.h || x >= fb.w {
+                break;
+            }
+            let n = sw.min(fb.w - x);
+            let dst = (y + yy) * fb.w + x;
+            fb.px[dst..dst + n].copy_from_slice(&tmp[yy * sw..yy * sw + n]);
+        }
+        return;
+    }
+    for yy in 0..h {
+        if sy + yy >= fb.h || y + yy >= fb.h || sx >= fb.w || x >= fb.w {
+            continue;
+        }
+        let n = w.min(fb.w - sx).min(fb.w - x);
+        let src = (sy + yy) * fb.w + sx;
+        let dst = (y + yy) * fb.w + x;
+        fb.px.copy_within(src..src + n, dst);
     }
 }
 
@@ -559,12 +597,14 @@ fn decode_hextile(
             pos += 1;
             if sub & 1 != 0 {
                 // Raw tile.
-                for yy in 0..th {
-                    for xx in 0..tw {
-                        let c = read_pixel(data, &mut pos).ok_or("Hextile rawが短すぎます")?;
-                        fb.set_px(x + tx + xx, y + ty + yy, c);
-                    }
+                if pos + tw * th * 4 > data.len() {
+                    return Err("Hextile rawが短すぎます".into());
                 }
+                for yy in 0..th {
+                    let start = pos + yy * tw * 4;
+                    fb.write_wire_row(x + tx, y + ty + yy, &data[start..start + tw * 4]);
+                }
+                pos += tw * th * 4;
             } else {
                 if sub & 2 != 0 {
                     bg = read_pixel(data, &mut pos).ok_or("Hextile背景が短すぎます")?;
@@ -611,8 +651,8 @@ fn decode_hextile(
 /// and return the dirty bounding box (x, y, w, h). Other messages
 /// (SetColourMapEntries, Bell, ServerCutText) are consumed and
 /// return Ok(None).
-pub fn read_server_message(
-    stream: &mut TcpStream,
+pub fn read_server_message<R: Read>(
+    stream: &mut R,
     fb: &mut Framebuffer,
 ) -> Result<Option<(usize, usize, usize, usize)>, String> {
     let mut ty = [0u8; 1];
@@ -641,8 +681,7 @@ pub fn read_server_message(
                         "VNC矩形サイズが異常です: {w}x{h}（上限 {MAX_DIMENSION}x{MAX_DIMENSION}）"
                     ));
                 }
-                let payload = read_rect_payload(stream, w, h, enc)?;
-                decode_rect(fb, x, y, w, h, enc, &payload)?;
+                decode_rect_stream(stream, fb, x, y, w, h, enc)?;
                 // Clamp the dirty box to the framebuffer: a rect
                 // partly/fully outside must not panic the console
                 // reader (audit v0.5.3 C-M7).
@@ -698,77 +737,139 @@ pub fn read_server_message(
     }
 }
 
-/// Read the exact payload of one rectangle. Hextile has no length
-/// prefix, so walk the tiles to know how many bytes to consume;
-/// read incrementally tile by tile instead.
-fn read_rect_payload(
-    stream: &mut TcpStream,
+/// Read exactly `n` bytes from `reader` into a fresh buffer.
+fn read_vec<R: Read>(reader: &mut R, n: usize) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; n];
+    reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Decode one rectangle directly from the wire (v0.13.1).
+///
+/// The old path buffered the whole payload first (a Vec per rect)
+/// and, for hextile, did many tiny read_exact calls per tile
+/// (8100 tiles at 1080p). Callers now pass a large BufReader and
+/// tiles/rows are decoded as they arrive: one pass, no payload
+/// copy. Dimensions were validated by the caller before any
+/// payload is read.
+pub(crate) fn decode_rect_stream_for_bench(
+    reader: &mut &[u8],
+    fb: &mut Framebuffer,
     w: usize,
     h: usize,
-    enc: i32,
-) -> Result<Vec<u8>, String> {
-    if enc != ENC_DESKTOP_SIZE && !valid_dimensions(w, h) {
-        return Err(format!("VNC矩形サイズが異常です: {w}x{h}"));
-    }
-    match enc {
+) -> Result<(), String> {
+    decode_rect_stream(reader, fb, 0, 0, w, h, ENC_HEXTILE)
+}
+
+fn decode_rect_stream<R: Read>(
+    reader: &mut R,
+    fb: &mut Framebuffer,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    encoding: i32,
+) -> Result<(), String> {
+    match encoding {
         ENC_RAW => {
-            let mut buf = vec![0u8; w * h * 4];
-            stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
-            Ok(buf)
+            // One row at a time: bounded buffer, no whole-rect Vec.
+            let mut row = vec![0u8; w * 4];
+            for yy in 0..h {
+                reader.read_exact(&mut row).map_err(|e| e.to_string())?;
+                fb.write_wire_row(x, y + yy, &row);
+            }
+            Ok(())
         }
         ENC_COPYRECT => {
-            let mut buf = vec![0u8; 4];
-            stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
-            Ok(buf)
+            let head = read_vec(reader, 4)?;
+            let sx = u16::from_be_bytes(head[0..2].try_into().unwrap()) as usize;
+            let sy = u16::from_be_bytes(head[2..4].try_into().unwrap()) as usize;
+            copy_rect(fb, sx, sy, x, y, w, h);
+            Ok(())
         }
-        ENC_DESKTOP_SIZE => Ok(Vec::new()),
         ENC_HEXTILE => {
-            let mut buf = Vec::new();
-            let cap = w * h * 4 + (w / 16 + 1) * (h / 16 + 1) * 1600;
+            let mut bg = 0u32;
+            let mut fg = 0u32;
             let mut ty = 0;
             while ty < h {
                 let th = (h - ty).min(16);
                 let mut tx = 0;
                 while tx < w {
                     let tw = (w - tx).min(16);
-                    let mut sub = [0u8; 1];
-                    stream.read_exact(&mut sub).map_err(|e| e.to_string())?;
-                    buf.push(sub[0]);
-                    let take = |stream: &mut TcpStream, buf: &mut Vec<u8>, n: usize| {
-                        if buf.len() + n > cap {
-                            return Err("VNC Hextileデータが大きすぎます".to_string());
+                    let mut sub_b = [0u8; 1];
+                    reader.read_exact(&mut sub_b).map_err(|e| e.to_string())?;
+                    let sub = sub_b[0];
+                    if sub & 1 != 0 {
+                        // Raw tile: rows straight into the fb.
+                        let mut row = vec![0u8; tw * 4];
+                        for yy in 0..th {
+                            reader.read_exact(&mut row).map_err(|e| e.to_string())?;
+                            fb.write_wire_row(x + tx, y + ty + yy, &row);
                         }
-                        let start = buf.len();
-                        buf.resize(start + n, 0);
-                        stream
-                            .read_exact(&mut buf[start..])
-                            .map_err(|e| e.to_string())
-                    };
-                    if sub[0] & 1 != 0 {
-                        take(stream, &mut buf, tw * th * 4)?;
                     } else {
-                        if sub[0] & 2 != 0 {
-                            take(stream, &mut buf, 4)?;
+                        if sub & 2 != 0 {
+                            bg = read_wire_pixel(reader)?;
                         }
-                        if sub[0] & 4 != 0 {
-                            take(stream, &mut buf, 4)?;
+                        if sub & 4 != 0 {
+                            fg = read_wire_pixel(reader)?;
                         }
-                        if sub[0] & 8 != 0 {
-                            let mut count = [0u8; 1];
-                            stream.read_exact(&mut count).map_err(|e| e.to_string())?;
-                            buf.push(count[0]);
-                            let per = if sub[0] & 16 != 0 { 6 } else { 2 };
-                            take(stream, &mut buf, count[0] as usize * per)?;
+                        fb.fill_rect(x + tx, y + ty, tw, th, bg);
+                        if sub & 8 != 0 {
+                            let mut n_b = [0u8; 1];
+                            reader.read_exact(&mut n_b).map_err(|e| e.to_string())?;
+                            let n = n_b[0] as usize;
+                            if sub & 16 != 0 {
+                                for _ in 0..n {
+                                    let color = read_wire_pixel(reader)?;
+                                    let mut xywh = [0u8; 2];
+                                    reader
+                                        .read_exact(&mut xywh)
+                                        .map_err(|e| e.to_string())?;
+                                    let (sx, sy, sw, sh) = unpack_xywh(xywh[0], xywh[1]);
+                                    fb.fill_rect(x + tx + sx, y + ty + sy, sw, sh, color);
+                                }
+                            } else {
+                                for _ in 0..n {
+                                    let mut xywh = [0u8; 2];
+                                    reader
+                                        .read_exact(&mut xywh)
+                                        .map_err(|e| e.to_string())?;
+                                    let (sx, sy, sw, sh) = unpack_xywh(xywh[0], xywh[1]);
+                                    fb.fill_rect(x + tx + sx, y + ty + sy, sw, sh, fg);
+                                }
+                            }
                         }
                     }
                     tx += 16;
                 }
                 ty += 16;
             }
-            Ok(buf)
+            Ok(())
+        }
+        ENC_DESKTOP_SIZE => {
+            if !valid_dimensions(w, h) {
+                return Err(format!("VNC画面サイズが異常です: {w}x{h}"));
+            }
+            *fb = Framebuffer::new(w, h);
+            Ok(())
         }
         other => Err(format!("未対応のVNCエンコーディングです: {other}")),
     }
+}
+
+fn read_wire_pixel<R: Read>(reader: &mut R) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    reader.read_exact(&mut b).map_err(|e| e.to_string())?;
+    Ok(((b[2] as u32) << 16) | ((b[1] as u32) << 8) | b[0] as u32)
+}
+
+fn unpack_xywh(xy: u8, wh: u8) -> (usize, usize, usize, usize) {
+    (
+        (xy >> 4) as usize,
+        (xy & 0x0f) as usize,
+        (wh >> 4) as usize + 1,
+        (wh & 0x0f) as usize + 1,
+    )
 }
 
 /// Connect to a guest VNC server on localhost and complete the
@@ -919,16 +1020,65 @@ mod tests {
 
     #[test]
     fn huge_raw_rect_rejected_before_payload() {
-        // Audit C-H3: the payload reader must refuse absurd
-        // dimensions without allocating w*h*4 or reading a byte.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(addr).unwrap();
-        let (_server, _) = listener.accept().unwrap();
-        let err = read_rect_payload(&mut client, 65535, 65535, ENC_RAW).unwrap_err();
-        assert!(err.contains("異常"), "{err}");
-        let err = read_rect_payload(&mut client, 8192, 8192, ENC_HEXTILE).unwrap_err();
-        assert!(err.contains("異常"), "{err}");
+        // Audit C-H3: absurd rect dimensions are refused from the
+        // header alone, without allocating w*h*4 or reading any
+        // payload byte (the stream ends right after the header;
+        // a payload read would error differently / block).
+        for (w, h, enc) in [(65535u16, 65535u16, ENC_RAW), (8192, 8192, ENC_HEXTILE)] {
+            let mut msg = vec![0u8, 0, 0, 1]; // FramebufferUpdate, 1 rect
+            msg.extend_from_slice(&0u16.to_be_bytes()); // x
+            msg.extend_from_slice(&0u16.to_be_bytes()); // y
+            msg.extend_from_slice(&w.to_be_bytes());
+            msg.extend_from_slice(&h.to_be_bytes());
+            msg.extend_from_slice(&enc.to_be_bytes());
+            let mut fb = Framebuffer::new(4, 4);
+            let err = read_server_message(&mut &msg[..], &mut fb).unwrap_err();
+            assert!(err.contains("異常"), "{err}");
+        }
+    }
+
+    #[test]
+    fn stream_decode_matches_buffered() {
+        // v0.13.1: the streaming decoder must produce exactly
+        // the buffered decoder's framebuffer for raw, copyrect
+        // (overlapping scroll) and hextile payloads.
+        let mut wire = Vec::new();
+        // Raw 4x2 at (0,0): red, green, blue, white / black x4.
+        for c in [0xFF0000u32, 0x00FF00, 0x0000FF, 0xFFFFFF, 0, 0, 0, 0] {
+            wire.extend_from_slice(&[(c & 0xff) as u8, (c >> 8) as u8, (c >> 16) as u8, 0]);
+        }
+        let mut a = Framebuffer::new(8, 8);
+        let mut b = Framebuffer::new(8, 8);
+        decode_rect(&mut a, 0, 0, 4, 2, ENC_RAW, &wire).unwrap();
+        decode_rect_stream(&mut &wire[..], &mut b, 0, 0, 4, 2, ENC_RAW).unwrap();
+        assert_eq!(a.px, b.px);
+        // CopyRect overlapping: copy (0,0,4,2) to (1,1).
+        let mut cr = Vec::new();
+        cr.extend_from_slice(&0u16.to_be_bytes());
+        cr.extend_from_slice(&0u16.to_be_bytes());
+        decode_rect(&mut a, 1, 1, 4, 2, ENC_COPYRECT, &cr).unwrap();
+        decode_rect_stream(&mut &cr[..], &mut b, 1, 1, 4, 2, ENC_COPYRECT).unwrap();
+        assert_eq!(a.px, b.px);
+        // Hextile 16x16: bg specified + fg subrects coloured.
+        let hex: Vec<u8> = vec![
+            0x1e, // bg|fg|any-subrects|subrects-coloured
+            0x10, 0x20, 0x30, 0, // bg wire B,G,R,x
+            0x40, 0x50, 0x60, 0, // fg
+            2,    // 2 subrects
+            0x01, 0x02, 0x03, 0, 0x00, 0x33, // colour, xy, wh
+            0x04, 0x05, 0x06, 0, 0x44, 0x22,
+        ];
+        decode_rect(&mut a, 0, 0, 16, 16, ENC_HEXTILE, &hex).unwrap();
+        decode_rect_stream(&mut &hex[..], &mut b, 0, 0, 16, 16, ENC_HEXTILE).unwrap();
+        assert_eq!(a.px, b.px);
+        // Hextile raw tile.
+        let mut raw_tile = vec![0x01u8];
+        for i in 0..16 * 16u32 {
+            raw_tile.extend_from_slice(&[i as u8, (i >> 8) as u8, 0x80, 0]);
+        }
+        decode_rect(&mut a, 0, 0, 16, 16, ENC_HEXTILE, &raw_tile).unwrap();
+        decode_rect_stream(&mut &raw_tile[..], &mut b, 0, 0, 16, 16, ENC_HEXTILE).unwrap();
+        assert_eq!(a.px, b.px);
     }
 
     #[test]
