@@ -1556,9 +1556,19 @@ def extract_spice_html5() -> None:
     src/thirdparty/*.js and the licence texts under
     usr/share/yadoos/spice-html5/ (the Web GUI generates the
     entry HTML and serves these files)."""
-    archive = fetch(SPICE_HTML5_URL,
-                    CACHE / f"spice-html5-{SPICE_HTML5_COMMIT[:12]}.tar.gz")
-    digest = sha256(archive)
+    cache_path = CACHE / f"spice-html5-{SPICE_HTML5_COMMIT[:12]}.tar.gz"
+    # A corrupt/truncated download must not kill the build (CI
+    # full-build 2026-12-29 got a tarball whose sha256 differed):
+    # re-fetch up to 3 times before giving up.
+    digest = None
+    for attempt in range(3):
+        archive = fetch(SPICE_HTML5_URL, cache_path)
+        digest = sha256(archive)
+        if digest == SPICE_HTML5_SHA256:
+            break
+        print(f"  spice-html5 sha256 mismatch ({digest}); re-fetching")
+        cache_path.unlink(missing_ok=True)
+        time.sleep(5 * (attempt + 1))
     if digest != SPICE_HTML5_SHA256:
         raise SystemExit(
             f"spice-html5 tarball sha256 mismatch: {digest} != "
