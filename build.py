@@ -207,7 +207,10 @@ SPICE_HTML5_COMMIT = "85262d0a4f9c0d9996575e0afa57d680fcf5bd6f"
 SPICE_HTML5_URL = ("https://gitlab.freedesktop.org/spice/spice-html5/"
                    f"-/archive/{SPICE_HTML5_COMMIT}/"
                    f"spice-html5-{SPICE_HTML5_COMMIT}.tar.gz")
-SPICE_HTML5_SHA256 = ("679d08ed49db48f9fc815c2d9a0324a9e162feedfe301c4d1c8af89d942f1275")
+# GitLab regenerated this archive 2026-12-29 (top dir renamed to
+# spice-html5-master; file contents verified identical to the
+# previous archive by diff -r), so the pinned hash changed.
+SPICE_HTML5_SHA256 = ("7bd8c02d57b91b50b46c28d41182b040b007108f04bb3010136fa0234efa30bc")
 
 # SPICE extract-only table (v0.13.0): Alpine package -> member
 # path prefixes to take (soname symlink + versioned real file
