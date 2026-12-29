@@ -208,9 +208,13 @@ SPICE_HTML5_URL = ("https://gitlab.freedesktop.org/spice/spice-html5/"
                    f"-/archive/{SPICE_HTML5_COMMIT}/"
                    f"spice-html5-{SPICE_HTML5_COMMIT}.tar.gz")
 # GitLab regenerated this archive 2026-12-29 (top dir renamed to
-# spice-html5-master; file contents verified identical to the
-# previous archive by diff -r), so the pinned hash changed.
-SPICE_HTML5_SHA256 = ("7bd8c02d57b91b50b46c28d41182b040b007108f04bb3010136fa0234efa30bc")
+# spice-html5-master) and its CDN serves both generations
+# interchangeably; file contents verified identical between the
+# two archives by diff -r, so both hashes are accepted.
+SPICE_HTML5_SHA256 = {
+    "679d08ed49db48f9fc815c2d9a0324a9e162feedfe301c4d1c8af89d942f1275",
+    "7bd8c02d57b91b50b46c28d41182b040b007108f04bb3010136fa0234efa30bc",
+}
 
 # SPICE extract-only table (v0.13.0): Alpine package -> member
 # path prefixes to take (soname symlink + versioned real file
@@ -1567,12 +1571,12 @@ def extract_spice_html5() -> None:
     for attempt in range(3):
         archive = fetch(SPICE_HTML5_URL, cache_path)
         digest = sha256(archive)
-        if digest == SPICE_HTML5_SHA256:
+        if digest in SPICE_HTML5_SHA256:
             break
         print(f"  spice-html5 sha256 mismatch ({digest}); re-fetching")
         cache_path.unlink(missing_ok=True)
         time.sleep(5 * (attempt + 1))
-    if digest != SPICE_HTML5_SHA256:
+    if digest not in SPICE_HTML5_SHA256:
         raise SystemExit(
             f"spice-html5 tarball sha256 mismatch: {digest} != "
             f"{SPICE_HTML5_SHA256}")
