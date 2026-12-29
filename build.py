@@ -353,8 +353,28 @@ def fetch(url: str, dest: Path, max_age_days: float | None = None,
     dest.parent.mkdir(parents=True, exist_ok=True)
     print(f"  download {url}")
     tmp = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(url) as resp, open(tmp, "wb") as out:
-        shutil.copyfileobj(resp, out)
+    # Transient upstream failures (rate limits, CDN hiccups) must
+    # not kill a release build: retry with backoff (v0.13.2 CI
+    # full-build died on a single spice-html5 fetch).
+    last_err = None
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "yadoos-build/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp, \
+                    open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            last_err = None
+            break
+        except Exception as err:  # noqa: BLE001 - retry any fetch error
+            last_err = err
+            tmp.unlink(missing_ok=True)
+            if attempt < 3:
+                wait = 5 * (attempt + 1)
+                print(f"  download failed ({err}); retry in {wait}s")
+                time.sleep(wait)
+    if last_err is not None:
+        raise SystemExit(f"download failed after 4 attempts: {url}: {last_err}")
     if expected_size is not None and tmp.stat().st_size != expected_size:
         got = tmp.stat().st_size
         tmp.unlink(missing_ok=True)
