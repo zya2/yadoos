@@ -45,7 +45,7 @@ YadoOS の答えは単純で、**稼働中の OS を書き換えない**こと�
 
 設計の詳細は [docs/DESIGN.md](docs/DESIGN.md)。
 
-## できること（v0.13.1）
+## できること（v0.13.2）
 
 - **VM 管理（Web GUI）**: 落ち着いたエンタープライズ風の管理画面
   （ダークスレートのヘッダー、左ナビゲーター、データグリッド）。
@@ -691,7 +691,7 @@ FM TOWNSと同じく、VM作成のプリセット／アーキテクチャ
 
 ## 試し方（Windows QEMU スターター）
 
-1. `yadoos-v0.13.0-qemu-windows.zip` を展開する。
+1. `yadoos-v0.13.2-qemu-windows.zip` を展開する。
 2. QEMU が無ければ `winget install -e --id SoftwareFreedomConservancy.QEMU`。
 3. `run-qemu-windows.bat` をダブルクリック（空きポート自動選択、
    エラー時はウィンドウが残る）。
@@ -715,7 +715,7 @@ QEMU の中では入れ子仮想化が効かないため、ゲストは TCG エ�
 |---|---|
 | `yadoos-v0.13.0.iso` | 実機導入用。UEFI/BIOS両対応ライブ/インストーラー |
 | `yadoos-v0.13.0.img` | 永続ディスクイメージ（QEMU / USBへDD書き込みしてそのまま使う） |
-| `yadoos-v0.13.0-qemu-windows.zip` | WindowsでQEMU試用するスターター |
+| `yadoos-v0.13.2-qemu-windows.zip` | WindowsでQEMU試用するスターター |
 | `yadoos-v0.13.0-update.zip` | 導入済みYadoOSのA/B更新パッケージ |
 
 ISOはCD/DVDに焼くか、Rufus（**DDモード推奨**。ISOモードでも

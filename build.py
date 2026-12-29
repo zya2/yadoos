@@ -51,7 +51,7 @@ ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 CACHE = BUILD / "cache"
 ROOTFS = BUILD / "rootfs"
-VERSION = "0.13.1"
+VERSION = "0.13.2"
 
 # build.py VERSION and Cargo.toml must agree (the binary reports
 # CARGO_PKG_VERSION; the ISO marker / starter names come from here).

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.13.2 (2026-12-28)
+
+週次依存チェックによるメンテナンスリリース。機能変更なし。
+
+- Rustクレート互換更新6件: cc 1.14.0→1.16.0、
+  libc 0.2.191→0.2.192、proc-macro2 1.0.107→1.0.113、
+  syn 3.0.10→3.0.12、thiserror/thiserror-impl
+  2.0.21→2.0.26。sha2/webpki-roots/generic-arrayは
+  バージョン制約のため保留。
+- 同梱Alpine v3.25パッケージ248件は最新APKINDEXと
+  照合済みで変更なし（linux-lts 7.3.11-r0、
+  QEMU 11.1.4-r0等）。v3.26未存在。MAMEは
+  edge/testing 0.285-r2のまま（上流0.289はmusl
+  パッケージなしで保留）。DOSBox-X 2026.12.01、
+  C-BIOS 0.29、spice-html5も同梱と同一。
+
 ## v0.13.1 (2026-12-27)
 
 本体GUIの高速化（ぬるぬる化）。主目的は表示メインのVMを
